@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,11 +13,9 @@ pub fn format_utc_rfc3339(time: SystemTime) -> String {
     if nanos == 0 {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
     } else {
-        let mut frac = format!("{nanos:09}");
-        while frac.ends_with('0') {
-            frac.pop();
-        }
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
+        let frac = format!("{nanos:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{trimmed}Z")
     }
 }
 
@@ -26,10 +23,6 @@ pub fn format_utc_rfc3339(time: SystemTime) -> String {
 fn civil_from_unix(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
     let rem = unix_secs.rem_euclid(86_400) as u32;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -40,27 +33,17 @@ fn civil_from_unix(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32, hour, min, sec)
+    (
+        year,
+        m as u32,
+        d as u32,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+    )
 }
 
-#[derive(Clone, Copy)]
-pub enum Level {
-    Info,
-    Warn,
-    Error,
-}
-
-impl fmt::Display for Level {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Level::Info => f.write_str("INFO"),
-            Level::Warn => f.write_str("WARN"),
-            Level::Error => f.write_str("ERROR"),
-        }
-    }
-}
-
-pub fn format_log_line(level: Level, msg: &str, fields: &[(&str, Value)]) -> String {
+fn emit(level: &str, msg: &str, fields: &[(&str, Value)]) {
     let mut map = Map::with_capacity(fields.len() + 3);
     map.insert(
         "time".to_string(),
@@ -71,25 +54,20 @@ pub fn format_log_line(level: Level, msg: &str, fields: &[(&str, Value)]) -> Str
     for (k, v) in fields {
         map.insert((*k).to_string(), v.clone());
     }
-    serde_json::to_string(&Value::Object(map)).unwrap_or_default()
-}
-
-pub fn emit(level: Level, msg: &str, fields: &[(&str, Value)]) {
-    let line = format_log_line(level, msg, fields);
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{line}");
+    let line = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 pub fn info(msg: &str, fields: &[(&str, Value)]) {
-    emit(Level::Info, msg, fields);
+    emit("INFO", msg, fields);
 }
 
 pub fn warn(msg: &str, fields: &[(&str, Value)]) {
-    emit(Level::Warn, msg, fields);
+    emit("WARN", msg, fields);
 }
 
 pub fn error(msg: &str, fields: &[(&str, Value)]) {
-    emit(Level::Error, msg, fields);
+    emit("ERROR", msg, fields);
 }
 
 #[cfg(test)]

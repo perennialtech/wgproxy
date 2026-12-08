@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -65,21 +64,18 @@ impl Options {
             ("SHUTDOWN_TIMEOUT", &mut o.shutdown_timeout),
         ] {
             if let Ok(val) = std::env::var(name) {
-                let d = parse_go_duration(&val)
+                *target = parse_go_duration(&val)
                     .filter(|d| !d.is_zero())
                     .ok_or_else(|| format!("{name} must be a positive duration"))?;
-                *target = d;
             }
         }
 
         if let Ok(val) = std::env::var("MAX_ACTIVE") {
-            let n: usize = val
+            o.max_active = val
                 .parse()
-                .map_err(|_| "MAX_ACTIVE must be a positive integer".to_string())?;
-            if n < 1 {
-                return Err("MAX_ACTIVE must be a positive integer".to_string());
-            }
-            o.max_active = n;
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "MAX_ACTIVE must be a positive integer".to_string())?;
         }
 
         o.proxy_addr =
@@ -94,27 +90,20 @@ impl Options {
 /// Parses Go `time.ParseDuration` syntax (e.g. `10s`, `1m30s`, `500ms`, `1.5h`).
 /// Returns `None` on invalid syntax or negative durations.
 pub fn parse_go_duration(input: &str) -> Option<Duration> {
-    let s = input;
-    if s.is_empty() || s.starts_with('-') {
+    if input.is_empty() || input.starts_with('-') {
         return None;
     }
-    let s = s.strip_prefix('+').unwrap_or(s);
-    if s == "0" {
+    let mut rest = input.strip_prefix('+').unwrap_or(input);
+    if rest == "0" {
         return Some(Duration::ZERO);
     }
 
-    let mut rest = s;
     let mut total_nanos: u128 = 0;
-
     while !rest.is_empty() {
-        let mut int_part: u128 = 0;
-        let mut frac_part: u128 = 0;
-        let mut frac_scale: u128 = 1;
-        let mut has_int = false;
-        let mut has_frac = false;
-
         let bytes = rest.as_bytes();
-        let mut i = 0;
+        let (mut i, mut int_part, mut frac_part, mut frac_scale) = (0usize, 0u128, 0u128, 1u128);
+        let (mut has_int, mut has_frac) = (false, false);
+
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             has_int = true;
             int_part = int_part
@@ -163,45 +152,37 @@ pub fn parse_go_duration(input: &str) -> Option<Duration> {
     }
 
     let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
-    let nanos = (total_nanos % 1_000_000_000) as u32;
-    Some(Duration::new(secs, nanos))
+    Some(Duration::new(secs, (total_nanos % 1_000_000_000) as u32))
 }
 
 pub fn split_host_port(address: &str) -> Result<(&str, &str), String> {
     if let Some(rest) = address.strip_prefix('[') {
-        let end = rest
-            .find(']')
+        let (host, after) = rest
+            .split_once(']')
             .ok_or_else(|| "expected host:port".to_string())?;
-        let host = &rest[..end];
-        let after = &rest[end + 1..];
         let port = after
             .strip_prefix(':')
             .ok_or_else(|| "expected host:port".to_string())?;
         Ok((host, port))
     } else {
-        let colon = address
-            .rfind(':')
+        let (host, port) = address
+            .rsplit_once(':')
             .ok_or_else(|| "expected host:port".to_string())?;
-        let host = &address[..colon];
         if host.contains(':') {
             return Err("expected host:port".to_string());
         }
-        let port = &address[colon + 1..];
         Ok((host, port))
     }
 }
 
 pub fn parse_port(value: &str) -> Result<u16, String> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("port must be an integer between 1 and 65535".to_string());
+    if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = value.parse::<u16>()
+        && n > 0
+    {
+        return Ok(n);
     }
-    let n: u16 = value
-        .parse()
-        .map_err(|_| "port must be an integer between 1 and 65535".to_string())?;
-    if n == 0 {
-        return Err("port must be an integer between 1 and 65535".to_string());
-    }
-    Ok(n)
+    Err("port must be an integer between 1 and 65535".to_string())
 }
 
 pub fn normalize_listen_address(address: &str) -> Result<String, String> {
@@ -228,24 +209,15 @@ pub fn parse_authority(address: &str) -> Result<(String, u16), String> {
     }) {
         return Err("invalid destination host".to_string());
     }
-    if host.contains(':') {
-        let ip: IpAddr = host
-            .parse()
-            .map_err(|_| "invalid IPv6 destination".to_string())?;
-        if !ip.is_ipv6() {
-            return Err("invalid IPv6 destination".to_string());
-        }
+    if host.contains(':') && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+        return Err("invalid IPv6 destination".to_string());
     }
-    let port_num = parse_port(port)?;
-    Ok((host.to_string(), port_num))
+    Ok((host.to_string(), parse_port(port)?))
 }
 
 pub fn validate_admin_address(address: &str) -> Result<(), String> {
-    let (host, _port) = parse_authority(address).map_err(|e| format!("ADMIN_ADDR: {e}"))?;
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|_| "ADMIN_ADDR must use a numeric loopback address".to_string())?;
-    if !ip.is_loopback() {
+    let (host, _) = parse_authority(address).map_err(|e| format!("ADMIN_ADDR: {e}"))?;
+    if !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         return Err("ADMIN_ADDR must use a numeric loopback address".to_string());
     }
     Ok(())
@@ -273,54 +245,38 @@ pub fn parse_http_url(raw: &str, allow_https: bool) -> Result<ParsedUrl, String>
         return Err("unsupported URL scheme".to_string());
     }
 
-    let (authority_raw, path_and_query) = match rest.find(['/', '?']) {
+    let (authority_raw, suffix) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let path_and_query = if path_and_query.starts_with('?') {
-        format!("/{path_and_query}")
-    } else if path_and_query.is_empty() {
+    let path_and_query = if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else if suffix.is_empty() {
         "/".to_string()
     } else {
-        path_and_query.to_string()
+        suffix.to_string()
     };
 
     if authority_raw.is_empty() || authority_raw.contains('@') || authority_raw.ends_with(':') {
         return Err("invalid URL authority".to_string());
     }
 
-    let (host, port) = if let Some(bracketed) = authority_raw.strip_prefix('[') {
-        let end = bracketed
-            .find(']')
-            .ok_or_else(|| "invalid URL authority".to_string())?;
-        let host = &bracketed[..end];
-        let after = &bracketed[end + 1..];
-        let port = if after.is_empty() {
-            if scheme_lower == "https" { 443 } else { 80 }
-        } else {
-            let p = after
-                .strip_prefix(':')
-                .ok_or_else(|| "invalid URL authority".to_string())?;
-            parse_port(p)?
-        };
-        (host, port)
-    } else if let Some((h, p)) = authority_raw.rsplit_once(':') {
-        if h.contains(':') {
-            return Err("invalid URL authority".to_string());
-        }
-        (h, parse_port(p)?)
+    let default_port = if scheme_lower == "https" { 443 } else { 80 };
+    let needs_default_port = if authority_raw.starts_with('[') {
+        authority_raw.ends_with(']')
     } else {
-        let default_port = if scheme_lower == "https" { 443 } else { 80 };
-        (authority_raw, default_port)
+        !authority_raw.contains(':')
     };
-
-    let joined = join_host_port(host, port);
-    let (validated_host, validated_port) = parse_authority(&joined)?;
+    let (host, port) = if needs_default_port {
+        parse_authority(&format!("{authority_raw}:{default_port}"))?
+    } else {
+        parse_authority(authority_raw)?
+    };
 
     Ok(ParsedUrl {
         scheme: scheme_lower,
-        host: validated_host,
-        port: validated_port,
+        host,
+        port,
         host_header: authority_raw.to_string(),
         path_and_query,
     })
@@ -328,7 +284,9 @@ pub fn parse_http_url(raw: &str, allow_https: bool) -> Result<ParsedUrl, String>
 
 pub fn parse_health_url(raw: &str) -> Result<ParsedUrl, String> {
     parse_http_url(raw, true).map_err(|e| {
-        format!("HEALTHCHECK_URL must be an absolute HTTP or HTTPS URL without credentials or a fragment: {e}")
+        format!(
+            "HEALTHCHECK_URL must be an absolute HTTP or HTTPS URL without credentials or a fragment: {e}"
+        )
     })
 }
 
@@ -344,6 +302,58 @@ pub fn join_host_port(host: &str, port: u16) -> String {
 pub struct IpPrefix {
     pub addr: IpAddr,
     pub prefix_len: u8,
+}
+
+impl IpPrefix {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (addr_str, len_str) = value.split_once('/')?;
+        if addr_str.contains('%') {
+            return None;
+        }
+        let addr: IpAddr = addr_str.parse().ok()?;
+        let prefix_len: u8 = len_str.parse().ok()?;
+        let max_bits = if addr.is_ipv4() { 32 } else { 128 };
+        (prefix_len <= max_bits).then_some(Self { addr, prefix_len })
+    }
+
+    pub fn masked(self) -> Self {
+        let addr = match self.addr {
+            IpAddr::V4(v4) => {
+                let mask = if self.prefix_len == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix_len)
+                };
+                IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+            }
+            IpAddr::V6(v6) => {
+                let mask = if self.prefix_len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix_len)
+                };
+                IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+            }
+        };
+        Self {
+            addr,
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                self.prefix_len == 0
+                    || ((u32::from(net) ^ u32::from(ip)) >> (32 - self.prefix_len)) == 0
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                self.prefix_len == 0
+                    || ((u128::from(net) ^ u128::from(ip)) >> (128 - self.prefix_len)) == 0
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -378,13 +388,13 @@ pub fn load_configs(directory: &Path) -> Result<Vec<ProfileConfig>, String> {
 
     let mut configs = Vec::with_capacity(names.len());
     for (name, path) in names {
-        let file = fs::File::open(&path).map_err(|e| format!("open {name}: {e}"))?;
-        let mut config =
-            parse_config(std::io::BufReader::new(file)).map_err(|e| format!("{name}: {e}"))?;
         let id = name.strip_suffix(".conf").unwrap_or("");
         if id.is_empty() {
             return Err("configuration filename must have a nonempty profile ID".to_string());
         }
+        let file = fs::File::open(&path).map_err(|e| format!("open {name}: {e}"))?;
+        let mut config =
+            parse_config(std::io::BufReader::new(file)).map_err(|e| format!("{name}: {e}"))?;
         config.id = id.to_string();
         configs.push(config);
     }
@@ -392,17 +402,47 @@ pub fn load_configs(directory: &Path) -> Result<Vec<ProfileConfig>, String> {
     if configs.is_empty() {
         return Err(format!("no .conf files in {}", directory.display()));
     }
-
     Ok(configs)
 }
 
 pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
-    let mut fields: HashMap<String, Vec<String>> = HashMap::new();
-    let mut sections: HashSet<String> = HashSet::new();
-    let mut section = String::new();
+    let (mut seen_iface, mut seen_peer) = (false, false);
+    let mut section = "";
+
+    let mut private_key: Option<String> = None;
+    let mut public_key: Option<String> = None;
+    let mut preshared_key: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut keepalive_raw: Option<String> = None;
+    let mut listen_port_raw: Option<String> = None;
+    let mut mtu_raw: Option<String> = None;
+    let (mut raw_addrs, mut raw_dns, mut raw_allowed) = (Vec::new(), Vec::new(), Vec::new());
+
+    fn set_once(
+        slot: &mut Option<String>,
+        val: &str,
+        line: usize,
+        name: &str,
+    ) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!("line {line}: duplicate directive {name}"));
+        }
+        *slot = Some(val.to_string());
+        Ok(())
+    }
+
+    fn push_list(list: &mut Vec<String>, val: &str, line: usize, name: &str) -> Result<(), String> {
+        for item in val.split(',').map(str::trim) {
+            if item.is_empty() {
+                return Err(format!("line {line}: empty item in {name}"));
+            }
+            list.push(item.to_string());
+        }
+        Ok(())
+    }
 
     for (idx, line_res) in reader.lines().enumerate() {
-        let line_number = idx + 1;
+        let line_no = idx + 1;
         let raw_line = line_res.map_err(|e| format!("read configuration: {e}"))?;
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -410,86 +450,100 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
         }
 
         if line.starts_with('[') {
-            if line != "[Interface]" && line != "[Peer]" {
-                return Err(format!("line {line_number}: unsupported section"));
+            match line {
+                "[Interface]" if !seen_iface => {
+                    seen_iface = true;
+                    section = "Interface";
+                }
+                "[Peer]" if !seen_peer => {
+                    seen_peer = true;
+                    section = "Peer";
+                }
+                "[Interface]" => {
+                    return Err(format!("line {line_no}: repeated Interface section"));
+                }
+                "[Peer]" => {
+                    return Err(format!("line {line_no}: repeated Peer section"));
+                }
+                _ => return Err(format!("line {line_no}: unsupported section")),
             }
-            let sec_name = line.trim_matches(|c| c == '[' || c == ']').to_string();
-            if !sections.insert(sec_name.clone()) {
-                return Err(format!("line {line_number}: repeated {sec_name} section"));
-            }
-            section = sec_name;
             continue;
         }
 
         let Some((k, v)) = line.split_once('=') else {
             return Err(format!(
-                "line {line_number}: expected a nonempty key=value inside a section"
+                "line {line_no}: expected a nonempty key=value inside a section"
             ));
         };
-        let key = k.trim();
-        let value = v.trim();
-        if value.is_empty() || section.is_empty() {
+        let (key, val) = (k.trim(), v.trim());
+        if val.is_empty() || section.is_empty() {
             return Err(format!(
-                "line {line_number}: expected a nonempty key=value inside a section"
+                "line {line_no}: expected a nonempty key=value inside a section"
             ));
         }
 
-        if !supported_field(&section, key) {
-            return Err(format!(
-                "line {line_number}: unsupported directive {section}.{key}"
-            ));
-        }
-
-        let name = format!("{section}.{key}");
-        let repeatable = matches!(key, "Address" | "DNS" | "AllowedIPs");
-        if fields.get(&name).is_some_and(|v| !v.is_empty()) && !repeatable {
-            return Err(format!("line {line_number}: duplicate directive {name}"));
-        }
-
-        if repeatable {
-            let entry = fields.entry(name.clone()).or_default();
-            for item in value.split(',') {
-                let item = item.trim();
-                if item.is_empty() {
-                    return Err(format!("line {line_number}: empty item in {name}"));
-                }
-                entry.push(item.to_string());
+        match (section, key) {
+            ("Interface", "PrivateKey") => {
+                set_once(&mut private_key, val, line_no, "Interface.PrivateKey")?
             }
-        } else {
-            fields.insert(name, vec![value.to_string()]);
+            ("Interface", "Address") => {
+                push_list(&mut raw_addrs, val, line_no, "Interface.Address")?
+            }
+            ("Interface", "DNS") => push_list(&mut raw_dns, val, line_no, "Interface.DNS")?,
+            ("Interface", "MTU") => set_once(&mut mtu_raw, val, line_no, "Interface.MTU")?,
+            ("Interface", "ListenPort") => {
+                set_once(&mut listen_port_raw, val, line_no, "Interface.ListenPort")?
+            }
+            ("Peer", "PublicKey") => set_once(&mut public_key, val, line_no, "Peer.PublicKey")?,
+            ("Peer", "PresharedKey") => {
+                set_once(&mut preshared_key, val, line_no, "Peer.PresharedKey")?
+            }
+            ("Peer", "AllowedIPs") => push_list(&mut raw_allowed, val, line_no, "Peer.AllowedIPs")?,
+            ("Peer", "Endpoint") => set_once(&mut endpoint, val, line_no, "Peer.Endpoint")?,
+            ("Peer", "PersistentKeepalive") => {
+                set_once(&mut keepalive_raw, val, line_no, "Peer.PersistentKeepalive")?
+            }
+            _ => {
+                return Err(format!(
+                    "line {line_no}: unsupported directive {section}.{key}"
+                ));
+            }
         }
     }
 
-    if !sections.contains("Interface") || !sections.contains("Peer") {
+    if !seen_iface || !seen_peer {
         return Err("exactly one Interface and one Peer section are required".to_string());
     }
 
-    for required in [
+    let private_key = decode_key(
         "Interface.PrivateKey",
-        "Interface.Address",
-        "Interface.DNS",
-        "Peer.PublicKey",
-        "Peer.AllowedIPs",
-        "Peer.Endpoint",
-    ] {
-        if fields.get(required).is_none_or(Vec::is_empty) {
-            return Err(format!("missing {required}"));
-        }
+        private_key
+            .as_deref()
+            .ok_or("missing Interface.PrivateKey")?,
+    )?;
+    if raw_addrs.is_empty() {
+        return Err("missing Interface.Address".to_string());
     }
+    if raw_dns.is_empty() {
+        return Err("missing Interface.DNS".to_string());
+    }
+    let public_key = decode_key(
+        "Peer.PublicKey",
+        public_key.as_deref().ok_or("missing Peer.PublicKey")?,
+    )?;
+    if raw_allowed.is_empty() {
+        return Err("missing Peer.AllowedIPs".to_string());
+    }
+    let endpoint = endpoint.ok_or("missing Peer.Endpoint")?;
+    let preshared_key = preshared_key
+        .as_deref()
+        .map(|s| decode_key("Peer.PresharedKey", s))
+        .transpose()?;
 
-    let private_key = decode_key("Interface.PrivateKey", &fields["Interface.PrivateKey"][0])?;
-    let public_key = decode_key("Peer.PublicKey", &fields["Peer.PublicKey"][0])?;
-    let preshared_key = match fields.get("Peer.PresharedKey") {
-        Some(vals) if !vals.is_empty() => Some(decode_key("Peer.PresharedKey", &vals[0])?),
-        _ => None,
-    };
-
-    let mut addresses = Vec::new();
-    let mut has_ipv4 = false;
-    let mut has_ipv6 = false;
-    for value in &fields["Interface.Address"] {
-        let prefix =
-            parse_ip_prefix(value).ok_or_else(|| "invalid Interface.Address".to_string())?;
+    let mut addresses = Vec::with_capacity(raw_addrs.len());
+    let (mut has_ipv4, mut has_ipv6) = (false, false);
+    for value in &raw_addrs {
+        let prefix = IpPrefix::parse(value).ok_or("invalid Interface.Address")?;
         if is_ipv4_mapped(prefix.addr) || prefix.addr.is_unspecified() || prefix.addr.is_multicast()
         {
             return Err("invalid Interface.Address".to_string());
@@ -499,15 +553,14 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
         has_ipv6 |= prefix.addr.is_ipv6();
     }
 
-    let mut allowed_ips = Vec::new();
-    let mut full_ipv4 = false;
-    let mut full_ipv6 = false;
-    for value in &fields["Peer.AllowedIPs"] {
-        let prefix = parse_ip_prefix(value).ok_or_else(|| "invalid Peer.AllowedIPs".to_string())?;
+    let mut allowed_ips = Vec::with_capacity(raw_allowed.len());
+    let (mut full_ipv4, mut full_ipv6) = (false, false);
+    for value in &raw_allowed {
+        let prefix = IpPrefix::parse(value).ok_or("invalid Peer.AllowedIPs")?;
         if is_ipv4_mapped(prefix.addr) {
             return Err("invalid Peer.AllowedIPs".to_string());
         }
-        let masked = mask_prefix(prefix);
+        let masked = prefix.masked();
         allowed_ips.push(masked);
         full_ipv4 |= masked.addr.is_ipv4() && masked.prefix_len == 0;
         full_ipv6 |= masked.addr.is_ipv6() && masked.prefix_len == 0;
@@ -518,20 +571,15 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
             "an IPv4 interface address and 0.0.0.0/0 in AllowedIPs are required".to_string(),
         );
     }
-
     let ipv6 = has_ipv6 && full_ipv6;
 
-    let mut dns = Vec::new();
-    for value in &fields["Interface.DNS"] {
-        if value.contains('%') {
-            return Err("Interface.DNS entries must be unscoped unicast IP addresses".to_string());
-        }
-        let addr: IpAddr = value.parse().map_err(|_| {
-            "Interface.DNS entries must be unscoped unicast IP addresses".to_string()
-        })?;
-        if addr.is_unspecified() || addr.is_multicast() || is_ipv4_mapped(addr) {
-            return Err("Interface.DNS entries must be unscoped unicast IP addresses".to_string());
-        }
+    let mut dns = Vec::with_capacity(raw_dns.len());
+    for value in &raw_dns {
+        let addr: IpAddr = (!value.contains('%'))
+            .then(|| value.parse().ok())
+            .flatten()
+            .filter(|a: &IpAddr| !a.is_unspecified() && !a.is_multicast() && !is_ipv4_mapped(*a))
+            .ok_or("Interface.DNS entries must be unscoped unicast IP addresses")?;
         if addr.is_ipv6() && !ipv6 {
             return Err("an IPv6 DNS server requires an IPv6 address and ::/0".to_string());
         }
@@ -539,41 +587,35 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
     }
 
     let (endpoint_host, endpoint_port) =
-        parse_authority(&fields["Peer.Endpoint"][0]).map_err(|e| format!("Peer.Endpoint: {e}"))?;
+        parse_authority(&endpoint).map_err(|e| format!("Peer.Endpoint: {e}"))?;
 
-    let keepalive = match fields.get("Peer.PersistentKeepalive") {
-        Some(vals) if !vals.is_empty() => vals[0]
-            .parse::<u16>()
-            .map_err(|_| "PersistentKeepalive must be between 0 and 65535".to_string())?,
-        _ => 0,
-    };
+    let keepalive = keepalive_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<u16>()
+                .map_err(|_| "PersistentKeepalive must be between 0 and 65535".to_string())
+        })
+        .transpose()?
+        .unwrap_or(0);
 
-    if let Some(vals) = fields.get("Interface.ListenPort")
-        && !vals.is_empty()
+    if let Some(lp) = listen_port_raw.as_deref()
+        && lp.parse::<u16>().ok() != Some(0)
     {
-        let n = vals[0].parse::<u16>().map_err(|_| {
-            "only ListenPort = 0 is supported; local ports are allocated automatically".to_string()
-        })?;
-        if n != 0 {
-            return Err(
-                "only ListenPort = 0 is supported; local ports are allocated automatically"
-                    .to_string(),
-            );
-        }
+        return Err(
+            "only ListenPort = 0 is supported; local ports are allocated automatically".to_string(),
+        );
     }
 
-    let mtu = match fields.get("Interface.MTU") {
-        Some(vals) if !vals.is_empty() => {
-            let n: i32 = vals[0]
-                .parse()
-                .map_err(|_| "MTU must be between 576 and 65535".to_string())?;
-            if !(576..=65535).contains(&n) {
-                return Err("MTU must be between 576 and 65535".to_string());
-            }
-            n as u16
-        }
-        _ => 1420,
-    };
+    let mtu = mtu_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<u16>()
+                .ok()
+                .filter(|&n| n >= 576)
+                .ok_or_else(|| "MTU must be between 576 and 65535".to_string())
+        })
+        .transpose()?
+        .unwrap_or(1420);
 
     if ipv6 && mtu < 1280 {
         return Err("IPv6 requires an MTU of at least 1280".to_string());
@@ -596,82 +638,15 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
 }
 
 fn decode_key(field: &str, raw: &str) -> Result<[u8; 32], String> {
-    let bytes = BASE64
+    BASE64
         .decode(raw)
-        .map_err(|_| format!("{field} must be a base64-encoded 32-byte key"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| format!("{field} must be a base64-encoded 32-byte key"))?;
-    Ok(arr)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| format!("{field} must be a base64-encoded 32-byte key"))
 }
 
 fn is_ipv4_mapped(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
-        IpAddr::V4(_) => false,
-    }
-}
-
-fn parse_ip_prefix(value: &str) -> Option<IpPrefix> {
-    let (addr_str, len_str) = value.split_once('/')?;
-    if addr_str.contains('%') {
-        return None;
-    }
-    let addr: IpAddr = addr_str.parse().ok()?;
-    let prefix_len: u8 = len_str.parse().ok()?;
-    let max_bits = match addr {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    if prefix_len > max_bits {
-        return None;
-    }
-    Some(IpPrefix { addr, prefix_len })
-}
-
-fn mask_prefix(prefix: IpPrefix) -> IpPrefix {
-    match prefix.addr {
-        IpAddr::V4(v4) => {
-            let bits = u32::from(v4);
-            let mask = if prefix.prefix_len == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix.prefix_len)
-            };
-            IpPrefix {
-                addr: IpAddr::V4(Ipv4Addr::from(bits & mask)),
-                prefix_len: prefix.prefix_len,
-            }
-        }
-        IpAddr::V6(v6) => {
-            let bits = u128::from(v6);
-            let mask = if prefix.prefix_len == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix.prefix_len)
-            };
-            IpPrefix {
-                addr: IpAddr::V6(Ipv6Addr::from(bits & mask)),
-                prefix_len: prefix.prefix_len,
-            }
-        }
-    }
-}
-
-fn supported_field(section: &str, key: &str) -> bool {
-    matches!(
-        (section, key),
-        ("Interface", "PrivateKey")
-            | ("Interface", "Address")
-            | ("Interface", "DNS")
-            | ("Interface", "MTU")
-            | ("Interface", "ListenPort")
-            | ("Peer", "PublicKey")
-            | ("Peer", "PresharedKey")
-            | ("Peer", "AllowedIPs")
-            | ("Peer", "Endpoint")
-            | ("Peer", "PersistentKeepalive")
-    )
+    matches!(addr, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
 }
 
 #[cfg(test)]
