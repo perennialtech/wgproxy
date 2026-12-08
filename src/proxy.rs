@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -21,9 +22,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
-use crate::config::{join_host_port, parse_authority, parse_http_url};
-use crate::log;
-use crate::profile::{Profile, ProfileStatus, ProxyBoxBody};
+use crate::config::{ParsedUrl, join_host_port, parse_authority, parse_http_url};
+use crate::profile::{PooledConnReturn, Profile, ProfileStatus, ProxyBoxBody};
+use crate::{log, wait_true};
 
 /// After either side of a CONNECT tunnel half-closes, the opposite direction
 /// has a 90-second inactivity timeout reset on bounded forward progress.
@@ -35,11 +36,6 @@ pub const RELAY_WRITE_CHUNK: usize = 1024;
 
 const RELAY_READ_BUF: usize = 4 * 1024;
 
-struct TunnelRecord {
-    started: Instant,
-    abort_tx: watch::Sender<bool>,
-}
-
 struct GatewayState {
     next_profile: usize,
     full_since: Option<Instant>,
@@ -48,7 +44,7 @@ struct GatewayState {
     active: usize,
     max_active: usize,
     next_tunnel_id: u64,
-    tunnels: HashMap<u64, TunnelRecord>,
+    tunnels: HashMap<u64, Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,20 +106,12 @@ impl Gateway {
             .store(unix_now_ns(), Ordering::Relaxed);
     }
 
-    pub fn last_activity_ns(&self) -> i64 {
-        self.last_activity_ns.load(Ordering::Relaxed)
-    }
-
-    pub fn set_last_activity_ns(&self, ns: i64) {
-        self.last_activity_ns.store(ns, Ordering::Relaxed);
-    }
-
     pub fn force_close_rx(&self) -> watch::Receiver<bool> {
         self.force_close_tx.subscribe()
     }
 
     pub fn begin(&self) -> bool {
-        let rejected_info = {
+        let (total, active, maximum) = {
             let mut st = self.state.lock().unwrap();
             if st.draining {
                 return false;
@@ -142,7 +130,6 @@ impl Gateway {
             (total, st.active, st.max_active)
         };
 
-        let (total, active, maximum) = rejected_info;
         if total == 1 || total & (total - 1) == 0 {
             log::warn(
                 "proxy admission rejected",
@@ -210,51 +197,39 @@ impl Gateway {
         if st.draining || st.closed || st.active != 0 || self.profiles.is_empty() {
             return false;
         }
-
         let guards: Vec<_> = self
             .profiles
             .iter()
             .map(|p| p.health.read().unwrap())
             .collect();
-
-        for h in &guards {
-            if !h.checked || h.healthy || h.failed_checks < 2 {
-                return false;
-            }
+        if guards
+            .iter()
+            .any(|h| !h.checked || h.healthy || h.failed_checks < 2)
+        {
+            return false;
         }
-
         st.draining = true;
         drop(guards);
         true
     }
 
     pub fn force_close(&self) {
-        let aborts: Vec<watch::Sender<bool>> = {
+        {
             let mut st = self.state.lock().unwrap();
             st.draining = true;
             st.closed = true;
-            st.tunnels.values().map(|t| t.abort_tx.clone()).collect()
-        };
-        let _ = self.force_close_tx.send(true);
-        for abort_tx in aborts {
-            let _ = abort_tx.send(true);
         }
+        let _ = self.force_close_tx.send(true);
     }
 
-    fn add_tunnel(&self, abort_tx: watch::Sender<bool>) -> Option<u64> {
+    fn add_tunnel(&self) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
         if st.closed {
             return None;
         }
         let id = st.next_tunnel_id;
         st.next_tunnel_id += 1;
-        st.tunnels.insert(
-            id,
-            TunnelRecord {
-                started: Instant::now(),
-                abort_tx,
-            },
-        );
+        st.tunnels.insert(id, Instant::now());
         Some(id)
     }
 
@@ -272,52 +247,39 @@ impl Gateway {
                 return (false, "capacity exhausted");
             }
         }
-        for p in &self.profiles {
-            if p.is_healthy() {
-                return (true, "");
-            }
+        if self.profiles.iter().any(|p| p.is_healthy()) {
+            (true, "")
+        } else {
+            (false, "no healthy WireGuard profiles")
         }
-        (false, "no healthy WireGuard profiles")
     }
 
     pub fn status(&self) -> GatewayStatus {
         let st = self.state.lock().unwrap();
         let now = Instant::now();
-        let oldest = st.tunnels.values().map(|t| t.started).min();
-        let oldest_tunnel_seconds = oldest
-            .map(|s| now.saturating_duration_since(s).as_secs() as i64)
-            .unwrap_or(0);
-        let full_for_seconds = st
-            .full_since
-            .map(|s| now.saturating_duration_since(s).as_secs() as i64)
-            .unwrap_or(0);
-
+        let elapsed_secs =
+            |t: Option<Instant>| t.map_or(0, |s| now.saturating_duration_since(s).as_secs() as i64);
         let now_ns = unix_now_ns();
-        let last_act = self.last_activity_ns.load(Ordering::Relaxed);
-        let last_activity_seconds = if last_act > 0 {
-            ((now_ns - last_act).max(0)) / 1_000_000_000
-        } else {
-            0
-        };
-        let last_rej = self.last_capacity_reject_ns.load(Ordering::Relaxed);
-        let last_rejection_seconds = if last_rej > 0 {
-            ((now_ns - last_rej).max(0)) / 1_000_000_000
-        } else {
-            0
+        let since_ns = |ts: i64| {
+            if ts > 0 {
+                (now_ns - ts).max(0) / 1_000_000_000
+            } else {
+                0
+            }
         };
 
         GatewayStatus {
             active: st.active,
             max_active: st.max_active,
             open_tunnels: st.tunnels.len(),
-            oldest_tunnel_seconds,
-            full_for_seconds,
+            oldest_tunnel_seconds: elapsed_secs(st.tunnels.values().copied().min()),
+            full_for_seconds: elapsed_secs(st.full_since),
             rejected_capacity_total: self.rejected_capacity.load(Ordering::Relaxed),
             rejected_profiles_total: self.rejected_profiles.load(Ordering::Relaxed),
             half_closed_timeouts_total: self.half_close_timeouts.load(Ordering::Relaxed),
             completed_total: self.completed.load(Ordering::Relaxed),
-            last_activity_seconds,
-            last_rejection_seconds,
+            last_activity_seconds: since_ns(self.last_activity_ns.load(Ordering::Relaxed)),
+            last_rejection_seconds: since_ns(self.last_capacity_reject_ns.load(Ordering::Relaxed)),
         }
     }
 
@@ -327,18 +289,19 @@ impl Gateway {
 }
 
 pub fn eligible_for_restart(states: &[ProfileStatus], active: usize) -> bool {
-    if active != 0 || states.is_empty() {
-        return false;
-    }
-    states
-        .iter()
-        .all(|p| p.checked && !p.healthy && p.consecutive_failures >= 2)
+    active == 0
+        && !states.is_empty()
+        && states
+            .iter()
+            .all(|p| p.checked && !p.healthy && p.consecutive_failures >= 2)
 }
 
-/// Releases the gateway admission slot and profile active count when dropped.
+/// Releases the gateway admission slot, profile active count, and optional tunnel
+/// registration when dropped.
 struct OperationGuard {
     gateway: Arc<Gateway>,
     profile: Option<Arc<Profile>>,
+    tunnel_id: Option<u64>,
 }
 
 impl OperationGuard {
@@ -346,6 +309,7 @@ impl OperationGuard {
         Self {
             gateway,
             profile: None,
+            tunnel_id: None,
         }
     }
 
@@ -353,10 +317,17 @@ impl OperationGuard {
         profile.active.fetch_add(1, Ordering::Relaxed);
         self.profile = Some(profile);
     }
+
+    fn attach_tunnel(&mut self, id: u64) {
+        self.tunnel_id = Some(id);
+    }
 }
 
 impl Drop for OperationGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.tunnel_id.take() {
+            self.gateway.remove_tunnel(id);
+        }
         if let Some(p) = self.profile.take() {
             p.active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -365,22 +336,33 @@ impl Drop for OperationGuard {
 }
 
 /// Body wrapper that records gateway activity on every streamed frame, signals
-/// optional request-body completion, and holds optional guards (admission slot +
-/// pooled connection return) until stream completion.
+/// optional request-body completion, and holds optional guards until stream end.
 struct TrackedBody<B> {
     inner: B,
     gateway: Arc<Gateway>,
     on_end: Option<watch::Sender<bool>>,
     _guard: Option<OperationGuard>,
-    pool_return: Option<crate::profile::PooledConnReturn>,
+    pool_return: Option<PooledConnReturn>,
     allow_reuse: bool,
+}
+
+impl<B> TrackedBody<B> {
+    fn finish(&mut self, reusable: bool) {
+        if let Some(tx) = self.on_end.take() {
+            let _ = tx.send(true);
+        }
+        if reusable
+            && self.allow_reuse
+            && let Some(pr) = self.pool_return.as_mut()
+        {
+            pr.mark_reusable();
+        }
+    }
 }
 
 impl<B> Drop for TrackedBody<B> {
     fn drop(&mut self) {
-        if let Some(tx) = self.on_end.take() {
-            let _ = tx.send(true);
-        }
+        self.finish(false);
     }
 }
 
@@ -402,31 +384,11 @@ where
                     self.gateway.note_activity();
                 }
                 if self.inner.is_end_stream() {
-                    if let Some(tx) = self.on_end.take() {
-                        let _ = tx.send(true);
-                    }
-                    if self.allow_reuse
-                        && let Some(pr) = self.pool_return.as_mut()
-                    {
-                        pr.mark_reusable();
-                    }
+                    self.finish(true);
                 }
             }
-            Poll::Ready(None) => {
-                if let Some(tx) = self.on_end.take() {
-                    let _ = tx.send(true);
-                }
-                if self.allow_reuse
-                    && let Some(pr) = self.pool_return.as_mut()
-                {
-                    pr.mark_reusable();
-                }
-            }
-            Poll::Ready(Some(Err(_))) => {
-                if let Some(tx) = self.on_end.take() {
-                    let _ = tx.send(true);
-                }
-            }
+            Poll::Ready(None) => self.finish(true),
+            Poll::Ready(Some(Err(_))) => self.finish(false),
             Poll::Pending => {}
         }
         poll
@@ -441,26 +403,22 @@ where
     }
 }
 
+fn boxed_full(bytes: Bytes) -> ProxyBoxBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
 fn text_response(status: StatusCode, body: &str) -> Response<ProxyBoxBody> {
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(
-            Full::new(Bytes::from(format!("{body}\n")))
-                .map_err(|never| match never {})
-                .boxed(),
-        )
+        .body(boxed_full(Bytes::from(format!("{body}\n"))))
         .unwrap()
 }
 
 fn empty_response(status: StatusCode) -> Response<ProxyBoxBody> {
     Response::builder()
         .status(status)
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|never| match never {})
-                .boxed(),
-        )
+        .body(boxed_full(Bytes::new()))
         .unwrap()
 }
 
@@ -480,8 +438,7 @@ pub async fn handle_proxy_request(
         }
         (authority, None)
     } else {
-        let raw_uri = req.uri().to_string();
-        let Ok(parsed) = parse_http_url(&raw_uri, false) else {
+        let Ok(parsed) = parse_http_url(&req.uri().to_string(), false) else {
             return Ok(text_response(
                 StatusCode::BAD_REQUEST,
                 "use an absolute http:// URL, or CONNECT for HTTPS",
@@ -495,8 +452,7 @@ pub async fn handle_proxy_request(
                 "HTTP Upgrade is not supported; use CONNECT",
             ));
         }
-        let dest = join_host_port(&parsed.host, parsed.port);
-        (dest, Some(parsed))
+        (join_host_port(&parsed.host, parsed.port), Some(parsed))
     };
 
     if !gateway.begin() {
@@ -529,15 +485,21 @@ pub async fn handle_proxy_request(
     if is_connect {
         return Ok(handle_connect(gateway, profile, guard, req, destination).await);
     }
-
-    let parsed = parsed_http.unwrap();
-    Ok(handle_http_forward(gateway, profile, guard, req, destination, parsed).await)
+    Ok(handle_http_forward(
+        gateway,
+        profile,
+        guard,
+        req,
+        destination,
+        parsed_http.unwrap(),
+    )
+    .await)
 }
 
 async fn handle_connect(
     gateway: Arc<Gateway>,
     profile: Arc<Profile>,
-    guard: OperationGuard,
+    mut guard: OperationGuard,
     req: Request<Incoming>,
     destination: String,
 ) -> Response<ProxyBoxBody> {
@@ -553,7 +515,6 @@ async fn handle_connect(
     let upstream = match dial_res {
         Ok(s) => s,
         Err(err) => {
-            let is_timeout = err.kind() == io::ErrorKind::TimedOut;
             profile.request_health_check(false, true);
             log::warn(
                 "CONNECT upstream failed",
@@ -563,7 +524,7 @@ async fn handle_connect(
                     ("error", Value::String(err.to_string())),
                 ],
             );
-            let status = if is_timeout {
+            let status = if err.kind() == io::ErrorKind::TimedOut {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 StatusCode::BAD_GATEWAY
@@ -572,10 +533,10 @@ async fn handle_connect(
         }
     };
 
-    let (abort_tx, mut abort_rx) = watch::channel(false);
-    let Some(tunnel_id) = gateway.add_tunnel(abort_tx) else {
+    let Some(tunnel_id) = gateway.add_tunnel() else {
         return text_response(StatusCode::SERVICE_UNAVAILABLE, "proxy shutting down");
     };
+    guard.attach_tunnel(tunnel_id);
 
     let upgrade = hyper::upgrade::on(req);
     let gw_task = Arc::clone(&gateway);
@@ -583,23 +544,9 @@ async fn handle_connect(
 
     tokio::spawn(async move {
         let _guard = guard;
-        struct TunnelRemoveGuard {
-            gateway: Arc<Gateway>,
-            id: u64,
-        }
-        impl Drop for TunnelRemoveGuard {
-            fn drop(&mut self) {
-                self.gateway.remove_tunnel(self.id);
-            }
-        }
-        let _tunnel_guard = TunnelRemoveGuard {
-            gateway: Arc::clone(&gw_task),
-            id: tunnel_id,
-        };
-
         let upgraded = tokio::select! {
             biased;
-            _ = wait_true(&mut abort_rx) => return,
+            _ = wait_true(&mut force_rx) => return,
             res = upgrade => match res {
                 Ok(u) => u,
                 Err(_) => return,
@@ -609,19 +556,15 @@ async fn handle_connect(
         let Ok(parts) = upgraded.downcast::<TokioIo<tokio::net::TcpStream>>() else {
             return;
         };
-        let client_stream = parts.io.into_inner();
-        let initial_client_bytes = parts.read_buf;
-
         let gw_activity = Arc::clone(&gw_task);
         let gw_timeout = Arc::clone(&gw_task);
-        let dest_log = destination.clone();
 
         relay_with_idle_timeout(
-            client_stream,
+            parts.io.into_inner(),
             upstream,
-            initial_client_bytes,
+            parts.read_buf,
             HALF_CLOSED_IDLE_TIMEOUT,
-            Some(abort_rx),
+            Some(force_rx),
             move || gw_activity.note_activity(),
             move |direction| {
                 let total = gw_timeout
@@ -632,7 +575,7 @@ async fn handle_connect(
                     "CONNECT half-closed peer idle timeout",
                     &[
                         ("profile", Value::String(prof_id.clone())),
-                        ("destination", Value::String(dest_log.clone())),
+                        ("destination", Value::String(destination.clone())),
                         ("direction", Value::String(direction.to_string())),
                         (
                             "idle_timeout",
@@ -655,7 +598,7 @@ async fn handle_http_forward(
     guard: OperationGuard,
     req: Request<Incoming>,
     destination: String,
-    parsed: crate::config::ParsedUrl,
+    parsed: ParsedUrl,
 ) -> Response<ProxyBoxBody> {
     let (parts, body) = req.into_parts();
     let mut out_builder = Request::builder()
@@ -663,13 +606,11 @@ async fn handle_http_forward(
         .uri(&parsed.path_and_query)
         .version(Version::HTTP_11);
 
-    let stripped = hop_by_hop_headers(&parts.headers);
     for (name, value) in &parts.headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host" || stripped.contains(&lower) {
+        if name == http::header::HOST || is_hop_by_hop(&parts.headers, name) {
             continue;
         }
-        if lower == "te" {
+        if name == http::header::TE {
             if value
                 .to_str()
                 .is_ok_and(|v| v.eq_ignore_ascii_case("trailers"))
@@ -680,7 +621,6 @@ async fn handle_http_forward(
         }
         out_builder = out_builder.header(name, value);
     }
-
     if let Ok(host_val) = HeaderValue::from_str(&parsed.host_header) {
         out_builder = out_builder.header(http::header::HOST, host_val);
     }
@@ -697,9 +637,8 @@ async fn handle_http_forward(
     }
     .boxed();
 
-    let out_req = match out_builder.body(tracked_req_body) {
-        Ok(r) => r,
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid proxy request"),
+    let Ok(out_req) = out_builder.body(tracked_req_body) else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid proxy request");
     };
 
     let mut force_rx = gateway.force_close_rx();
@@ -714,7 +653,6 @@ async fn handle_http_forward(
     let (resp, mut pool_return) = match send_res {
         Ok(pair) => pair,
         Err(err) => {
-            let is_timeout = err.is_timeout();
             profile.request_health_check(err.is_client_aborted(), true);
             log::warn(
                 "HTTP upstream failed",
@@ -724,7 +662,7 @@ async fn handle_http_forward(
                     ("error", Value::String(err.to_string())),
                 ],
             );
-            let status = if is_timeout {
+            let status = if err.is_timeout() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 StatusCode::BAD_GATEWAY
@@ -734,21 +672,17 @@ async fn handle_http_forward(
     };
 
     let (resp_parts, resp_body) = resp.into_parts();
-    let upstream_closing = header_has_token(&resp_parts.headers, http::header::CONNECTION, "close")
-        || resp_parts.version == Version::HTTP_10;
-    let allow_reuse = !upstream_closing;
+    let allow_reuse = resp_parts.version != Version::HTTP_10
+        && !header_has_token(&resp_parts.headers, http::header::CONNECTION, "close");
     if allow_reuse && resp_body.is_end_stream() {
         pool_return.mark_reusable();
     }
 
-    let resp_stripped = hop_by_hop_headers(&resp_parts.headers);
     let mut client_resp = Response::builder().status(resp_parts.status);
     for (name, value) in &resp_parts.headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if resp_stripped.contains(&lower) {
-            continue;
+        if !is_hop_by_hop(&resp_parts.headers, name) {
+            client_resp = client_resp.header(name, value);
         }
-        client_resp = client_resp.header(name, value);
     }
 
     let streamed_body: ProxyBoxBody = TrackedBody {
@@ -766,44 +700,26 @@ async fn handle_http_forward(
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "Bad Gateway"))
 }
 
-fn hop_by_hop_headers(headers: &http::HeaderMap) -> HashSet<String> {
-    let mut set: HashSet<String> = [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "transfer-encoding",
-        "upgrade",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-
-    for value in headers.get_all(http::header::CONNECTION) {
-        if let Ok(s) = value.to_str() {
-            for token in s.split(',') {
-                let t = token.trim().to_ascii_lowercase();
-                if !t.is_empty() {
-                    set.insert(t);
-                }
-            }
-        }
-    }
-    set
+fn is_hop_by_hop(headers: &http::HeaderMap, name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || header_has_token(headers, http::header::CONNECTION, name.as_str())
 }
 
 fn header_has_token(headers: &http::HeaderMap, name: HeaderName, token: &str) -> bool {
-    for value in headers.get_all(name) {
-        if let Ok(s) = value.to_str() {
-            for part in s.split(',') {
-                if part.trim().eq_ignore_ascii_case(token) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 /// Bidirectional byte relay with TCP FIN half-close propagation, bounded 1 KiB writes,
@@ -845,7 +761,6 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
         Arc::clone(&on_activity),
         Arc::clone(&on_timeout),
     );
-
     let u2c = copy_direction(
         "upstream_to_client",
         upstream_r,
@@ -871,7 +786,7 @@ async fn copy_direction<R, W, FA, FT>(
     initial: Bytes,
     mut writer: W,
     idle_timeout: Duration,
-    mut self_arm_rx: watch::Receiver<bool>,
+    mut arm_rx: watch::Receiver<bool>,
     opp_arm_tx: watch::Sender<bool>,
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
@@ -884,88 +799,55 @@ async fn copy_direction<R, W, FA, FT>(
     FA: Fn() + Send + Sync + 'static,
     FT: Fn(&'static str) + Send + Sync + 'static,
 {
-    if !initial.is_empty() {
-        match write_bounded_with_idle(
-            &mut writer,
-            &initial,
-            idle_timeout,
-            &mut self_arm_rx,
-            &mut stop_rx,
-            &mut abort,
-            &on_activity,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(RelayErr::Timeout) => {
-                on_timeout(direction);
-                let _ = stop_tx.send(true);
-                return;
+    let res: Result<(), RelayErr> = async {
+        if !initial.is_empty() {
+            write_bounded_with_idle(
+                &mut writer,
+                &initial,
+                idle_timeout,
+                &mut arm_rx,
+                &mut stop_rx,
+                &mut abort,
+                &on_activity,
+            )
+            .await?;
+        }
+
+        let mut buf = vec![0u8; RELAY_READ_BUF];
+        loop {
+            let n = race_relay_io(
+                reader.read(&mut buf),
+                idle_timeout,
+                &mut arm_rx,
+                &mut stop_rx,
+                &mut abort,
+            )
+            .await?;
+            if n == 0 {
+                writer.shutdown().await.map_err(|_| RelayErr::Io)?;
+                let _ = opp_arm_tx.send(true);
+                return Ok(());
             }
-            Err(_) => {
-                let _ = stop_tx.send(true);
-                return;
-            }
+            on_activity();
+            write_bounded_with_idle(
+                &mut writer,
+                &buf[..n],
+                idle_timeout,
+                &mut arm_rx,
+                &mut stop_rx,
+                &mut abort,
+                &on_activity,
+            )
+            .await?;
         }
     }
+    .await;
 
-    let mut buf = vec![0u8; RELAY_READ_BUF];
-    loop {
-        let read_res = read_with_idle(
-            &mut reader,
-            &mut buf,
-            idle_timeout,
-            &mut self_arm_rx,
-            &mut stop_rx,
-            &mut abort,
-        )
-        .await;
-
-        match read_res {
-            Ok(0) => {
-                // Clean EOF: propagate TCP FIN half-close and arm opposite direction.
-                if writer.shutdown().await.is_err() {
-                    let _ = stop_tx.send(true);
-                    return;
-                }
-                let _ = opp_arm_tx.send(true);
-                return;
-            }
-            Ok(n) => {
-                on_activity();
-                match write_bounded_with_idle(
-                    &mut writer,
-                    &buf[..n],
-                    idle_timeout,
-                    &mut self_arm_rx,
-                    &mut stop_rx,
-                    &mut abort,
-                    &on_activity,
-                )
-                .await
-                {
-                    Ok(()) => {}
-                    Err(RelayErr::Timeout) => {
-                        on_timeout(direction);
-                        let _ = stop_tx.send(true);
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = stop_tx.send(true);
-                        return;
-                    }
-                }
-            }
-            Err(RelayErr::Timeout) => {
-                on_timeout(direction);
-                let _ = stop_tx.send(true);
-                return;
-            }
-            Err(_) => {
-                let _ = stop_tx.send(true);
-                return;
-            }
+    if let Err(err) = res {
+        if matches!(err, RelayErr::Timeout) {
+            on_timeout(direction);
         }
+        let _ = stop_tx.send(true);
     }
 }
 
@@ -975,54 +857,42 @@ pub enum RelayErr {
     Io,
 }
 
-async fn read_with_idle<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut [u8],
+async fn race_relay_io<T, F>(
+    io_fut: F,
     idle_timeout: Duration,
     arm_rx: &mut watch::Receiver<bool>,
     stop_rx: &mut watch::Receiver<bool>,
     abort: &mut Option<watch::Receiver<bool>>,
-) -> Result<usize, RelayErr> {
+) -> Result<T, RelayErr>
+where
+    F: Future<Output = io::Result<T>>,
+{
     if *stop_rx.borrow() || abort.as_ref().is_some_and(|a| *a.borrow()) {
         return Err(RelayErr::Stopped);
     }
 
-    let abort_fut = async {
-        match abort.as_mut() {
-            Some(rx) => {
-                let _ = rx.wait_for(|&v| v).await;
-            }
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(abort_fut);
-
-    let read_fut = reader.read(buf);
-    tokio::pin!(read_fut);
-
-    let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if *arm_rx.borrow() {
-        Some(Box::pin(tokio::time::sleep(idle_timeout)))
-    } else {
-        None
-    };
+    tokio::pin!(io_fut);
+    let mut armed = *arm_rx.borrow();
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
 
     loop {
-        let has_timer = timer.is_some();
-        let timer_fut = async {
-            match timer.as_mut() {
-                Some(t) => t.as_mut().await,
-                None => std::future::pending::<()>().await,
+        let abort_fut = async {
+            match abort.as_mut() {
+                Some(rx) => wait_true(rx).await,
+                None => std::future::pending().await,
             }
         };
 
         tokio::select! {
             biased;
             _ = wait_true(stop_rx) => return Err(RelayErr::Stopped),
-            _ = &mut abort_fut => return Err(RelayErr::Stopped),
-            res = &mut read_fut => return res.map_err(|_| RelayErr::Io),
-            _ = timer_fut => return Err(RelayErr::Timeout),
-            _ = wait_true(arm_rx), if !has_timer => {
-                timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
+            _ = abort_fut => return Err(RelayErr::Stopped),
+            res = &mut io_fut => return res.map_err(|_| RelayErr::Io),
+            _ = &mut sleep, if armed => return Err(RelayErr::Timeout),
+            _ = wait_true(arm_rx), if !armed => {
+                armed = true;
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
             }
         }
     }
@@ -1043,53 +913,15 @@ where
 {
     let mut written = 0;
     while written < data.len() {
-        if *stop_rx.borrow() || abort.as_ref().is_some_and(|a| *a.borrow()) {
-            return Err(RelayErr::Stopped);
-        }
-
         let end = (written + RELAY_WRITE_CHUNK).min(data.len());
-        let chunk = &data[written..end];
-
-        let abort_fut = async {
-            match abort.as_mut() {
-                Some(rx) => {
-                    let _ = rx.wait_for(|&v| v).await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(abort_fut);
-
-        let write_fut = writer.write(chunk);
-        tokio::pin!(write_fut);
-
-        let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if *arm_rx.borrow() {
-            Some(Box::pin(tokio::time::sleep(idle_timeout)))
-        } else {
-            None
-        };
-
-        let n = loop {
-            let has_timer = timer.is_some();
-            let timer_fut = async {
-                match timer.as_mut() {
-                    Some(t) => t.as_mut().await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            tokio::select! {
-                biased;
-                _ = wait_true(stop_rx) => return Err(RelayErr::Stopped),
-                _ = &mut abort_fut => return Err(RelayErr::Stopped),
-                res = &mut write_fut => break res.map_err(|_| RelayErr::Io)?,
-                _ = timer_fut => return Err(RelayErr::Timeout),
-                _ = wait_true(arm_rx), if !has_timer => {
-                    timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
-                }
-            }
-        };
-
+        let n = race_relay_io(
+            writer.write(&data[written..end]),
+            idle_timeout,
+            arm_rx,
+            stop_rx,
+            abort,
+        )
+        .await?;
         if n == 0 {
             return Err(RelayErr::Io);
         }
@@ -1112,35 +944,25 @@ pub async fn handle_admin_request(
 
     match req.uri().path() {
         "/livez" => Ok(empty_response(StatusCode::OK)),
-        "/readyz" => {
-            let (ready, reason) = gateway.ready();
-            if ready {
-                Ok(empty_response(StatusCode::OK))
-            } else {
-                Ok(text_response(StatusCode::SERVICE_UNAVAILABLE, reason))
-            }
-        }
+        "/readyz" => match gateway.ready() {
+            (true, _) => Ok(empty_response(StatusCode::OK)),
+            (false, reason) => Ok(text_response(StatusCode::SERVICE_UNAVAILABLE, reason)),
+        },
         "/status" => {
             #[derive(Serialize)]
             struct Payload {
                 gateway: GatewayStatus,
                 profiles: Vec<ProfileStatus>,
             }
-            let profiles: Vec<ProfileStatus> =
-                gateway.profiles.iter().map(|p| p.status()).collect();
             let payload = Payload {
                 gateway: gateway.status(),
-                profiles,
+                profiles: gateway.profiles.iter().map(|p| p.status()).collect(),
             };
             let body = serde_json::to_vec(&payload).unwrap_or_default();
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    Full::new(Bytes::from(body))
-                        .map_err(|never| match never {})
-                        .boxed(),
-                )
+                .body(boxed_full(Bytes::from(body)))
                 .unwrap())
         }
         _ => Ok(text_response(StatusCode::NOT_FOUND, "not found")),
@@ -1173,34 +995,24 @@ pub async fn serve_proxy_listener(
         let mut conn_force = gateway.force_close_rx();
 
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| {
-                let gw = Arc::clone(&gw);
-                async move { handle_proxy_request(gw, req).await }
-            });
+            let svc = service_fn(move |req| handle_proxy_request(Arc::clone(&gw), req));
             let mut conn = server_http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
                 .max_buf_size(64 << 10)
                 .half_close(true)
                 .keep_alive(true)
-                .serve_connection(io, svc)
+                .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades();
 
             let mut pinned = Pin::new(&mut conn);
             let mut draining = false;
-
             loop {
                 tokio::select! {
                     biased;
-                    _ = wait_true(&mut conn_force) => {
-                        // Forced shutdown: drop connection immediately (also drops TrackedBody + OperationGuard).
-                        break;
-                    }
+                    _ = wait_true(&mut conn_force) => break,
                     _ = &mut pinned => break,
                     _ = wait_true(&mut conn_drain), if !draining => {
-                        // Graceful drain: disable keep-alive and let the active request complete
-                        // within SHUTDOWN_TIMEOUT until force_close fires.
                         draining = true;
                         pinned.as_mut().graceful_shutdown();
                     }
@@ -1233,17 +1045,13 @@ pub async fn serve_admin_listener(
         let mut conn_stop = stop_rx.clone();
 
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| {
-                let gw = Arc::clone(&gw);
-                async move { handle_admin_request(gw, req).await }
-            });
+            let svc = service_fn(move |req| handle_admin_request(Arc::clone(&gw), req));
             let conn = server_http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(5))
                 .max_buf_size(16 << 10)
                 .keep_alive(true)
-                .serve_connection(io, svc);
+                .serve_connection(TokioIo::new(stream), svc);
 
             tokio::select! {
                 _ = tokio::time::timeout(Duration::from_secs(30), conn) => {}
@@ -1253,13 +1061,8 @@ pub async fn serve_admin_listener(
     }
 }
 
-async fn wait_true(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&v| v).await;
-}
-
 fn unix_now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
 }
