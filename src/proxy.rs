@@ -715,7 +715,7 @@ async fn handle_http_forward(
         Ok(pair) => pair,
         Err(err) => {
             let is_timeout = err.is_timeout();
-            profile.request_health_check(false, true);
+            profile.request_health_check(err.is_client_aborted(), true);
             log::warn(
                 "HTTP upstream failed",
                 &[

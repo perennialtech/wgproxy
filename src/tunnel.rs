@@ -4,10 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
 use gotatun::noise::errors::WireGuardError;
 use gotatun::noise::index_table::IndexTable;
 use gotatun::noise::rate_limiter::RateLimiter;
@@ -137,7 +136,6 @@ struct StackInner {
     endpoint_changed: Option<(SocketAddr, u16)>,
     persistent_keepalive: u16,
     closed: bool,
-    waiters: Vec<Waker>,
 }
 
 impl StackInner {
@@ -157,12 +155,6 @@ impl StackInner {
             }
         }
         self.next_ephemeral_port
-    }
-
-    fn wake_all(&mut self) {
-        for w in self.waiters.drain(..) {
-            w.wake();
-        }
     }
 
     fn reap_sockets(&mut self) {
@@ -291,7 +283,6 @@ impl Tunnel {
             endpoint_changed: None,
             persistent_keepalive: initial_keepalive,
             closed: false,
-            waiters: Vec::new(),
         };
 
         let tunnel = Arc::new(Self {
@@ -360,7 +351,6 @@ impl Tunnel {
                     t.abort();
                 }
             }
-            inner.wake_all();
         }
         self.notify.notify_one();
         if let Some(handle) = self.reactor_handle.lock().unwrap().take() {
@@ -1567,12 +1557,6 @@ pub fn parse_dns_question(query: &[u8]) -> Option<(String, u16)> {
     }
     let qtype = u16::from_be_bytes([query[end], query[end + 1]]);
     Some((name, qtype))
-}
-
-/// Ensures `BytesMut` is used cleanly for keepalive/empty packets when needed.
-#[allow(dead_code)]
-fn _empty_packet() -> Packet<[u8]> {
-    Packet::from_bytes(BytesMut::new())
 }
 
 #[cfg(test)]

@@ -82,7 +82,8 @@ impl Options {
             o.max_active = n;
         }
 
-        validate_listen_address(&o.proxy_addr).map_err(|e| format!("PROXY_ADDR: {e}"))?;
+        o.proxy_addr =
+            normalize_listen_address(&o.proxy_addr).map_err(|e| format!("PROXY_ADDR: {e}"))?;
         validate_admin_address(&o.admin_addr)?;
         parse_health_url(&o.health_url)?;
 
@@ -203,10 +204,14 @@ pub fn parse_port(value: &str) -> Result<u16, String> {
     Ok(n)
 }
 
-pub fn validate_listen_address(address: &str) -> Result<(), String> {
-    let (_host, port) = split_host_port(address)?;
-    parse_port(port)?;
-    Ok(())
+pub fn normalize_listen_address(address: &str) -> Result<String, String> {
+    let (host, port) = split_host_port(address)?;
+    let port_num = parse_port(port)?;
+    if host.is_empty() {
+        Ok(format!("0.0.0.0:{port_num}"))
+    } else {
+        Ok(address.to_string())
+    }
 }
 
 pub fn parse_authority(address: &str) -> Result<(String, u16), String> {

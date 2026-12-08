@@ -554,12 +554,17 @@ async fn send_with_header_timeout(
 #[derive(Debug)]
 pub enum UpstreamError {
     Timeout,
+    ClientAborted(String),
     Other(String),
 }
 
 impl UpstreamError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, UpstreamError::Timeout)
+    }
+
+    pub fn is_client_aborted(&self) -> bool {
+        matches!(self, UpstreamError::ClientAborted(_))
     }
 
     pub fn from_io(err: io::Error) -> Self {
@@ -571,7 +576,11 @@ impl UpstreamError {
     }
 
     pub fn from_hyper(err: hyper::Error) -> Self {
-        UpstreamError::Other(err.to_string())
+        if err.is_body_write_aborted() || err.is_user() {
+            UpstreamError::ClientAborted(err.to_string())
+        } else {
+            UpstreamError::Other(err.to_string())
+        }
     }
 }
 
@@ -579,7 +588,7 @@ impl std::fmt::Display for UpstreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpstreamError::Timeout => f.write_str("i/o timeout"),
-            UpstreamError::Other(msg) => f.write_str(msg),
+            UpstreamError::ClientAborted(msg) | UpstreamError::Other(msg) => f.write_str(msg),
         }
     }
 }

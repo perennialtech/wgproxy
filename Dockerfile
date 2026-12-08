@@ -2,6 +2,8 @@
 
 FROM rust:1-alpine AS build
 
+ARG TARGETARCH
+
 RUN apk add --no-cache musl-dev
 
 WORKDIR /src
@@ -9,9 +11,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+RUN --mount=type=cache,id=wgproxy-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=wgproxy-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=wgproxy-target-${TARGETARCH},target=/src/target \
     TARGET="$(rustc -vV | awk '/host:/ { print $2 }')" && \
     RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --release --locked --target "$TARGET" --bin wgproxy && \
