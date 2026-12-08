@@ -6,16 +6,13 @@ use std::time::Duration;
 use gotatun::noise::index_table::IndexTable;
 use gotatun::packet::PacketBufPool;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use wgproxy::config::{Options, load_configs, validate_admin_address};
-use wgproxy::log;
-use wgproxy::profile::{
-    Profile, ProfileStatus, build_tls_client_config, default_check_fn, run_health,
-};
+use wgproxy::profile::{Profile, ProfileStatus, build_tls_client_config, run_health};
 use wgproxy::proxy::{Gateway, eligible_for_restart, serve_admin_listener, serve_proxy_listener};
+use wgproxy::{http1_get_status, log};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -72,12 +69,10 @@ async fn serve() -> Result<(), String> {
 
     let proxy_local = proxy_listener
         .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| opts.proxy_addr.clone());
+        .map_or_else(|_| opts.proxy_addr.clone(), |a| a.to_string());
     let admin_local = admin_listener
         .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| opts.admin_addr.clone());
+        .map_or_else(|_| opts.admin_addr.clone(), |a| a.to_string());
 
     let gateway = Gateway::new(profiles.clone(), opts.max_active);
 
@@ -96,19 +91,23 @@ async fn serve() -> Result<(), String> {
         admin_stop_rx,
     ));
 
-    let check_fn = default_check_fn(opts.health_url.clone());
-    let mut health_tasks = Vec::with_capacity(profiles.len());
     let profile_count = profiles.len();
+    let mut health_tasks = Vec::with_capacity(profile_count);
     for (index, p) in profiles.iter().enumerate() {
         let delay = Duration::from_secs_f64(
             opts.health_interval.as_secs_f64() * (index as f64) / (profile_count as f64),
         );
+        let health_url = opts.health_url.clone();
         health_tasks.push(tokio::spawn(run_health(
             health_stop_rx.clone(),
             Arc::clone(p),
             opts.clone(),
             delay,
-            Arc::clone(&check_fn),
+            move |profile, timeout| {
+                let profile = Arc::clone(profile);
+                let url = health_url.clone();
+                async move { profile.check(&url, timeout).await }
+            },
         )));
     }
 
@@ -123,7 +122,7 @@ async fn serve() -> Result<(), String> {
     );
 
     let mut monitor = tokio::time::interval(Duration::from_secs(30));
-    monitor.tick().await; // skip immediate first tick to match Go time.NewTicker(30s)
+    monitor.tick().await;
 
     let shutdown_signal = wait_shutdown_signal();
     tokio::pin!(shutdown_signal);
@@ -132,29 +131,13 @@ async fn serve() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = &mut shutdown_signal => {
-                break;
-            }
+            _ = &mut shutdown_signal => break,
             _ = monitor.tick() => {
                 let status = gateway.status();
-                let mut healthy = 0usize;
-                let mut checked = 0usize;
-                let mut repeated_failures = 0usize;
-                let mut states: Vec<ProfileStatus> = Vec::with_capacity(profiles.len());
-
-                for p in &profiles {
-                    let s = p.status();
-                    if s.healthy {
-                        healthy += 1;
-                    }
-                    if s.checked {
-                        checked += 1;
-                    }
-                    if s.consecutive_failures >= 2 {
-                        repeated_failures += 1;
-                    }
-                    states.push(s);
-                }
+                let states: Vec<ProfileStatus> = profiles.iter().map(|p| p.status()).collect();
+                let healthy = states.iter().filter(|s| s.healthy).count();
+                let checked = states.iter().filter(|s| s.checked).count();
+                let repeated_failures = states.iter().filter(|s| s.consecutive_failures >= 2).count();
 
                 log::info(
                     "proxy status",
@@ -217,10 +200,7 @@ async fn serve() -> Result<(), String> {
         p.close();
     }
 
-    match serve_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    serve_err.map_or(Ok(()), Err)
 }
 
 async fn wait_shutdown_signal() {
@@ -244,28 +224,10 @@ async fn healthcheck_command() -> Result<(), String> {
     validate_admin_address(&address)?;
 
     let check = async {
-        let mut stream = TcpStream::connect(&address)
+        let stream = TcpStream::connect(&address)
             .await
             .map_err(|e| format!("connect {address}: {e}"))?;
-        let req = format!("GET /readyz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write request: {e}"))?;
-        let mut buf = [0u8; 512];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("read response: {e}"))?;
-        let line = std::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(|s| s.lines().next())
-            .ok_or_else(|| "invalid HTTP response".to_string())?;
-        let code: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| format!("unexpected status line: {line}"))?;
+        let code = http1_get_status(stream, &address, "/readyz").await?;
         if code != 200 {
             return Err(format!("not ready: status {code}"));
         }
