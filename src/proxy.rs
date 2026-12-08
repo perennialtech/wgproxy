@@ -33,7 +33,7 @@ pub const HALF_CLOSED_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// measurable progress within the half-close inactivity deadline.
 pub const RELAY_WRITE_CHUNK: usize = 1024;
 
-const RELAY_READ_BUF: usize = 8 * 1024;
+const RELAY_READ_BUF: usize = 4 * 1024;
 
 struct TunnelRecord {
     started: Instant,

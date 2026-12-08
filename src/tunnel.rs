@@ -161,7 +161,7 @@ impl StackInner {
             let (handle, dropped_at) = self.reaping[idx];
             let should_remove = {
                 let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-                if sock.state() == tcp::State::Closed {
+                if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
                     true
                 } else if now.duration_since(dropped_at) >= REAP_TIMEOUT {
                     sock.abort();
@@ -220,14 +220,14 @@ impl Tunnel {
         };
 
         let rate_limiter = Arc::new(RateLimiter::new(&static_public, 100));
-        let tunn = Tunn::new(
+        let tunn = Box::new(Tunn::new(
             static_private,
             peer_public,
             config.preshared_key,
             (initial_keepalive > 0).then_some(initial_keepalive),
             index_table,
             rate_limiter,
-        );
+        ));
 
         let mut device = VirtualIpDevice::new(config.mtu as usize);
         let started_at = Instant::now();
@@ -729,7 +729,7 @@ impl Drop for TunnelStream {
         if let Some(h) = self.handle.take() {
             let mut inner = self.tunnel.inner.lock().unwrap();
             let sock = inner.sockets.get_mut::<tcp::Socket>(h);
-            if sock.state() == tcp::State::Closed {
+            if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
                 inner.sockets.remove(h);
             } else {
                 sock.close();
@@ -1102,7 +1102,7 @@ async fn reactor_loop(
     tunnel: Arc<Tunnel>,
     udp: UdpSocket,
     udp_is_v6: bool,
-    mut tunn: Tunn,
+    mut tunn: Box<Tunn>,
     allowed_ips: Vec<IpPrefix>,
     mut mtu_watcher: MtuWatcher,
     packet_pool: PacketBufPool<2048>,
