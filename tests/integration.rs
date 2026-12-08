@@ -27,7 +27,7 @@ use wgproxy::proxy::{
     Gateway, eligible_for_restart, relay_with_idle_timeout, serve_admin_listener,
     serve_proxy_listener, write_bounded_with_idle,
 };
-use wgproxy::tunnel::{Tunnel, build_dns_response, parse_dns_question};
+use wgproxy::tunnel::Tunnel;
 
 struct TestExit {
     server_tunnel: Arc<Tunnel>,
@@ -107,6 +107,73 @@ fn start_test_dns<F>(
             }
         }
     });
+}
+
+fn read_dns_qname(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut name = String::new();
+    loop {
+        let len = *msg.get(pos)? as usize;
+        pos += 1;
+        if len == 0 {
+            return Some((name, pos));
+        }
+        let label = std::str::from_utf8(msg.get(pos..pos + len)?).ok()?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(label);
+        pos += len;
+    }
+}
+
+fn parse_dns_question(query: &[u8]) -> Option<(String, u16)> {
+    if query.len() < 12 {
+        return None;
+    }
+    let (name, end) = read_dns_qname(query, 12)?;
+    if end + 4 > query.len() {
+        return None;
+    }
+    Some((name, u16::from_be_bytes([query[end], query[end + 1]])))
+}
+
+fn build_dns_response(query: &[u8], answers: &[(u16, IpAddr)]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let (_, q_end) = read_dns_qname(query, 12)?;
+    if q_end + 4 > query.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([query[q_end], query[q_end + 1]]);
+    let matching: Vec<IpAddr> = answers
+        .iter()
+        .filter_map(|&(t, ip)| (t == qtype).then_some(ip))
+        .collect();
+
+    let rd = u16::from_be_bytes([query[2], query[3]]) & 0x0100;
+    let mut out = Vec::with_capacity(query.len() + matching.len() * 28);
+    out.extend_from_slice(&query[0..2]);
+    out.extend_from_slice(&(0x8480 | rd).to_be_bytes());
+    out.extend_from_slice(&[0, 1]);
+    out.extend_from_slice(&(matching.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&query[12..q_end + 4]);
+
+    for ip in matching {
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        match ip {
+            IpAddr::V4(v4) => {
+                out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.extend_from_slice(&[0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    Some(out)
 }
 
 fn default_dns_respond(query: &[u8]) -> Option<Vec<u8>> {

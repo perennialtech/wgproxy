@@ -22,27 +22,24 @@ use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address,
 };
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use crate::config::{IpPrefix, ProfileConfig, parse_authority};
 use crate::log;
 
-/// Per-stream userspace TCP ring buffer sizes.
-/// 32 KiB RX + 32 KiB TX = 64 KiB total per active TCP stream, allocated on dial
-/// and immediately freed when the socket closes.
+/// Per-stream userspace TCP ring buffer sizes (64 KiB total per active stream,
+/// allocated on dial and freed when the socket closes).
 pub const TCP_RX_BUF: usize = 32 * 1024;
 pub const TCP_TX_BUF: usize = 32 * 1024;
-
-const UDP_DNS_RX_BUF: usize = 2048;
-const UDP_DNS_TX_BUF: usize = 1024;
-const TCP_DNS_RX_BUF: usize = 4096;
-const TCP_DNS_TX_BUF: usize = 1024;
 
 const MAX_DEVICE_QUEUE: usize = 64;
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_CLASS_IN: u16 = 1;
 
 struct VirtualIpDevice {
     mtu: usize,
@@ -50,40 +47,16 @@ struct VirtualIpDevice {
     tx_queue: VecDeque<Vec<u8>>,
 }
 
-impl VirtualIpDevice {
-    fn new(mtu: usize) -> Self {
-        Self {
-            mtu,
-            rx_queue: VecDeque::new(),
-            tx_queue: VecDeque::new(),
-        }
-    }
-
-    fn push_rx(&mut self, packet: Vec<u8>) {
-        if self.rx_queue.len() < MAX_DEVICE_QUEUE {
-            self.rx_queue.push_back(packet);
-        }
-    }
-}
-
 struct VirtualRxToken(Vec<u8>);
-
 impl RxToken for VirtualRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&mut self.0)
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
     }
 }
 
 struct VirtualTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
-
 impl TxToken for VirtualTxToken<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let result = f(&mut buf);
         if self.0.len() < MAX_DEVICE_QUEUE {
@@ -94,28 +67,18 @@ impl TxToken for VirtualTxToken<'_> {
 }
 
 impl Device for VirtualIpDevice {
-    type RxToken<'a>
-        = VirtualRxToken
-    where
-        Self: 'a;
-    type TxToken<'a>
-        = VirtualTxToken<'a>
-    where
-        Self: 'a;
+    type RxToken<'a> = VirtualRxToken;
+    type TxToken<'a> = VirtualTxToken<'a>;
 
-    fn receive(
-        &mut self,
-        _timestamp: SmolInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx_queue.pop_front()?;
-        Some((VirtualRxToken(pkt), VirtualTxToken(&mut self.tx_queue)))
+    fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        Some((
+            VirtualRxToken(self.rx_queue.pop_front()?),
+            VirtualTxToken(&mut self.tx_queue),
+        ))
     }
 
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if self.tx_queue.len() >= MAX_DEVICE_QUEUE {
-            return None;
-        }
-        Some(VirtualTxToken(&mut self.tx_queue))
+    fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
+        (self.tx_queue.len() < MAX_DEVICE_QUEUE).then_some(VirtualTxToken(&mut self.tx_queue))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -159,26 +122,37 @@ impl StackInner {
 
     fn reap_sockets(&mut self) {
         let now = Instant::now();
-        let mut idx = 0;
-        while idx < self.reaping.len() {
-            let (handle, dropped_at) = self.reaping[idx];
-            let should_remove = {
-                let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-                if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                    true
-                } else if now.duration_since(dropped_at) >= REAP_TIMEOUT {
-                    sock.abort();
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_remove {
-                self.sockets.remove(handle);
-                self.reaping.swap_remove(idx);
+        self.reaping.retain(|&(handle, dropped_at)| {
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            let remove = if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                true
+            } else if now.duration_since(dropped_at) >= REAP_TIMEOUT {
+                sock.abort();
+                true
             } else {
-                idx += 1;
+                false
+            };
+            if remove {
+                self.sockets.remove(handle);
             }
+            !remove
+        });
+    }
+}
+
+/// Aborts and removes a pending TCP socket if dial/accept is dropped or times out.
+struct PendingTcpSocket<'a> {
+    tunnel: &'a Tunnel,
+    handle: Option<SocketHandle>,
+}
+
+impl Drop for PendingTcpSocket<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let mut inner = self.tunnel.inner.lock().unwrap();
+            inner.sockets.get_mut::<tcp::Socket>(h).abort();
+            inner.sockets.remove(h);
+            self.tunnel.notify.notify_one();
         }
     }
 }
@@ -208,58 +182,51 @@ impl Tunnel {
 
         let static_private = StaticSecret::from(config.private_key);
         let static_public = PublicKey::from(&static_private);
-        let peer_public = PublicKey::from(config.public_key);
-
         let initial_endpoint = config
             .endpoint_host
             .parse::<IpAddr>()
             .ok()
             .map(|ip| SocketAddr::new(ip, config.endpoint_port));
-
         let initial_keepalive = if initial_endpoint.is_some() {
             config.keepalive
         } else {
             0
         };
 
-        let rate_limiter = Arc::new(RateLimiter::new(&static_public, 100));
         let tunn = Box::new(Tunn::new(
             static_private,
-            peer_public,
+            PublicKey::from(config.public_key),
             config.preshared_key,
             (initial_keepalive > 0).then_some(initial_keepalive),
             index_table,
-            rate_limiter,
+            Arc::new(RateLimiter::new(&static_public, 100)),
         ));
 
-        let mut device = VirtualIpDevice::new(config.mtu as usize);
-        let started_at = Instant::now();
+        let mut device = VirtualIpDevice {
+            mtu: config.mtu as usize,
+            rx_queue: VecDeque::new(),
+            tx_queue: VecDeque::new(),
+        };
         let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
         iface_cfg.random_seed = rand::random();
         let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::from_micros(0));
 
-        let mut ipv4_addr = None;
-        let mut ipv6_addr = None;
+        let (mut ipv4_addr, mut ipv6_addr) = (None, None);
         iface.update_ip_addrs(|addrs| {
             for &ip in &config.addresses {
                 match ip {
                     IpAddr::V4(v4) => {
-                        if ipv4_addr.is_none() {
-                            ipv4_addr = Some(v4);
-                        }
+                        ipv4_addr.get_or_insert(v4);
                         let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4), 32));
                     }
                     IpAddr::V6(v6) if config.ipv6 => {
-                        if ipv6_addr.is_none() {
-                            ipv6_addr = Some(v6);
-                        }
+                        ipv6_addr.get_or_insert(v6);
                         let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 128));
                     }
                     IpAddr::V6(_) => {}
                 }
             }
         });
-
         let ipv4_addr = ipv4_addr.ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidInput, "missing IPv4 interface address")
         })?;
@@ -273,18 +240,6 @@ impl Tunnel {
                 .add_default_ipv6_route(Ipv6Address::UNSPECIFIED);
         }
 
-        let inner = StackInner {
-            device,
-            iface,
-            sockets: SocketSet::new(Vec::new()),
-            reaping: Vec::new(),
-            next_ephemeral_port: 49152 + (rand::random::<u16>() % 16384),
-            endpoint: initial_endpoint,
-            endpoint_changed: None,
-            persistent_keepalive: initial_keepalive,
-            closed: false,
-        };
-
         let tunnel = Arc::new(Self {
             id: config.id.clone(),
             ipv4_addr,
@@ -292,16 +247,26 @@ impl Tunnel {
             dns_servers: config.dns.clone(),
             ipv6: config.ipv6,
             local_udp_port,
-            started_at,
-            inner: Mutex::new(inner),
+            started_at: Instant::now(),
+            inner: Mutex::new(StackInner {
+                device,
+                iface,
+                sockets: SocketSet::new(Vec::new()),
+                reaping: Vec::new(),
+                next_ephemeral_port: 49152 + (rand::random::<u16>() % 16384),
+                endpoint: initial_endpoint,
+                endpoint_changed: None,
+                persistent_keepalive: initial_keepalive,
+                closed: false,
+            }),
             notify: Notify::new(),
             shutdown: AtomicBool::new(false),
             reactor_handle: Mutex::new(None),
         });
 
+        let reactor_tunnel = Arc::clone(&tunnel);
         let allowed_ips = config.allowed_ips.clone();
         let mtu = config.mtu;
-        let reactor_tunnel = Arc::clone(&tunnel);
         let handle = tokio::spawn(async move {
             reactor_loop(
                 reactor_tunnel,
@@ -332,12 +297,11 @@ impl Tunnel {
     }
 
     pub fn set_endpoint(&self, endpoint: SocketAddr, keepalive: u16) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.endpoint = Some(endpoint);
-            inner.persistent_keepalive = keepalive;
-            inner.endpoint_changed = Some((endpoint, keepalive));
-        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.endpoint = Some(endpoint);
+        inner.persistent_keepalive = keepalive;
+        inner.endpoint_changed = Some((endpoint, keepalive));
+        drop(inner);
         self.notify.notify_one();
     }
 
@@ -359,8 +323,7 @@ impl Tunnel {
     }
 
     fn smol_now(&self) -> SmolInstant {
-        let micros = self.started_at.elapsed().as_micros().min(i64::MAX as u128) as i64;
-        SmolInstant::from_micros(micros)
+        SmolInstant::from_micros(self.started_at.elapsed().as_micros().min(i64::MAX as u128) as i64)
     }
 
     /// Dials a destination `host:port` strictly inside this isolated tunnel.
@@ -388,9 +351,8 @@ impl Tunnel {
 
         let mut last_err = io::Error::new(ErrorKind::NotFound, "no suitable address found");
         for ip in targets {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout"));
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout_err());
             }
             match self
                 .connect_ip(SocketAddr::new(ip, port), deadline, TCP_RX_BUF, TCP_TX_BUF)
@@ -398,9 +360,10 @@ impl Tunnel {
             {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
-                    let is_timeout = err.kind() == ErrorKind::TimedOut;
+                    let expired = err.kind() == ErrorKind::TimedOut
+                        && tokio::time::Instant::now() >= deadline;
                     last_err = err;
-                    if is_timeout && tokio::time::Instant::now() >= deadline {
+                    if expired {
                         return Err(last_err);
                     }
                 }
@@ -433,10 +396,7 @@ impl Tunnel {
         let handle = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                ));
+                return Err(closed_err());
             }
             let local_port = inner.alloc_ephemeral_port();
             let mut sock = tcp::Socket::new(
@@ -450,27 +410,9 @@ impl Tunnel {
                 .map_err(|e| io::Error::other(format!("tcp connect: {e:?}")))?;
             inner.sockets.add(sock)
         };
-
         self.notify.notify_one();
 
-        // Guard ensures socket is immediately aborted and removed if cancelled or timed out.
-        struct DialGuard<'a> {
-            tunnel: &'a Arc<Tunnel>,
-            handle: Option<SocketHandle>,
-        }
-        impl Drop for DialGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(h) = self.handle.take() {
-                    let mut inner = self.tunnel.inner.lock().unwrap();
-                    let sock = inner.sockets.get_mut::<tcp::Socket>(h);
-                    sock.abort();
-                    inner.sockets.remove(h);
-                    self.tunnel.notify.notify_one();
-                }
-            }
-        }
-
-        let mut guard = DialGuard {
+        let mut guard = PendingTcpSocket {
             tunnel: self,
             handle: Some(handle),
         };
@@ -478,10 +420,7 @@ impl Tunnel {
         let connect_fut = std::future::poll_fn(|cx| {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                )));
+                return Poll::Ready(Err(closed_err()));
             }
             let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
             match sock.state() {
@@ -498,18 +437,15 @@ impl Tunnel {
             }
         });
 
-        match tokio::time::timeout_at(deadline, connect_fut).await {
-            Ok(Ok(())) => {
-                let h = guard.handle.take().unwrap();
-                Ok(TunnelStream {
-                    tunnel: Arc::clone(self),
-                    handle: Some(h),
-                    remote,
-                })
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout")),
-        }
+        tokio::time::timeout_at(deadline, connect_fut)
+            .await
+            .map_err(|_| timeout_err())??;
+
+        Ok(TunnelStream {
+            tunnel: Arc::clone(self),
+            handle: guard.handle.take().unwrap(),
+            remote,
+        })
     }
 
     /// Binds a UDP socket inside this userspace tunnel (used for in-tunnel DNS and tests).
@@ -522,10 +458,7 @@ impl Tunnel {
         let handle = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                ));
+                return Err(closed_err());
             }
             let endpoint = match bind_addr {
                 Some(sa) => IpListenEndpoint {
@@ -552,7 +485,7 @@ impl Tunnel {
         self.notify.notify_one();
         Ok(TunnelUdpSocket {
             tunnel: Arc::clone(self),
-            handle: Some(handle),
+            handle,
         })
     }
 
@@ -575,33 +508,26 @@ impl Tunnel {
                 "invalid domain name",
             ));
         }
-
         if !self.ipv6 {
             let ips = self.resolve_qtype(host, DNS_TYPE_A, deadline).await?;
-            if ips.is_empty() {
-                return Err(io::Error::new(ErrorKind::NotFound, "no such host"));
-            }
-            return Ok(ips);
+            return (!ips.is_empty())
+                .then_some(ips)
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no such host"));
         }
 
-        // Dual-stack: issue A and AAAA queries concurrently sharing the exact same deadline.
+        // Dual-stack: issue A and AAAA concurrently sharing the exact same deadline.
         let (res_a, res_aaaa) = tokio::join!(
             self.resolve_qtype(host, DNS_TYPE_A, deadline),
             self.resolve_qtype(host, DNS_TYPE_AAAA, deadline),
         );
-
-        let mut addrs = Vec::new();
-        let mut last_err = None;
-        match res_a {
-            Ok(v) => addrs.extend(v),
-            Err(e) => last_err = Some(e),
-        }
-        match res_aaaa {
-            Ok(v) => addrs.extend(v),
-            Err(e) => {
-                if last_err.is_none() || e.kind() == ErrorKind::TimedOut {
+        let (mut addrs, mut last_err) = (Vec::new(), None);
+        for res in [res_a, res_aaaa] {
+            match res {
+                Ok(v) => addrs.extend(v),
+                Err(e) if last_err.is_none() || e.kind() == ErrorKind::TimedOut => {
                     last_err = Some(e);
                 }
+                Err(_) => {}
             }
         }
         if !addrs.is_empty() {
@@ -617,30 +543,29 @@ impl Tunnel {
         deadline: tokio::time::Instant,
     ) -> io::Result<Vec<IpAddr>> {
         let mut last_err = io::Error::new(ErrorKind::NotFound, "no DNS servers configured");
-        for _round in 0..2 {
+        for _ in 0..2 {
             for &server in &self.dns_servers {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
-                    return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout"));
+                    return Err(timeout_err());
                 }
                 let attempt_deadline = deadline.min(now + DNS_ATTEMPT_TIMEOUT);
                 match self
                     .dns_exchange(server, name, qtype, attempt_deadline)
                     .await
                 {
-                    Ok(DnsOutcome::Records(ips)) => {
-                        // NOERROR with 0 matching records (NODATA) is a terminal answer;
-                        // do not retry other servers or rounds.
-                        return Ok(ips);
-                    }
-                    Ok(DnsOutcome::NxDomain) => {
+                    Ok(DnsReply::Records(ips)) => return Ok(ips),
+                    Ok(DnsReply::NxDomain) => {
                         return Err(io::Error::new(ErrorKind::NotFound, "no such host"));
                     }
+                    Ok(DnsReply::Truncated | DnsReply::Mismatch) => {
+                        last_err = io::Error::other("invalid DNS response");
+                    }
                     Err(e) => {
-                        let timed_out_total = e.kind() == ErrorKind::TimedOut
+                        let expired = e.kind() == ErrorKind::TimedOut
                             && tokio::time::Instant::now() >= deadline;
                         last_err = e;
-                        if timed_out_total {
+                        if expired {
                             return Err(last_err);
                         }
                     }
@@ -656,70 +581,53 @@ impl Tunnel {
         name: &str,
         qtype: u16,
         deadline: tokio::time::Instant,
-    ) -> io::Result<DnsOutcome> {
+    ) -> io::Result<DnsReply> {
         let id: u16 = rand::random();
         let query = encode_dns_query(id, name, qtype)?;
         let target = SocketAddr::new(server, 53);
 
-        // First try UDP.
-        let udp = self.bind_udp(None, UDP_DNS_RX_BUF, UDP_DNS_TX_BUF)?;
-        udp.send_to(&query, target).await?;
-
-        let mut resp_buf = [0u8; 1280];
-        loop {
-            let (n, src) =
-                match tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf)).await {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout")),
-                };
-            if src != target {
-                continue;
-            }
-            match parse_dns_response(&resp_buf[..n], id, name, qtype) {
-                Ok(DnsParseResult::Truncated) => break,
-                Ok(DnsParseResult::Outcome(outcome)) => return Ok(outcome),
-                Err(DnsParseError::Mismatch) => continue,
-                Err(DnsParseError::ServerError(e)) => return Err(e),
+        // Try UDP first; fall back to TCP only on TC=1 truncation.
+        {
+            let udp = self.bind_udp(None, 2048, 1024)?;
+            udp.send_to(&query, target).await?;
+            let mut resp_buf = [0u8; 1280];
+            loop {
+                let (n, src) = tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf))
+                    .await
+                    .map_err(|_| timeout_err())??;
+                if src != target {
+                    continue;
+                }
+                match parse_dns_response(&resp_buf[..n], id, name, qtype)? {
+                    DnsReply::Mismatch => continue,
+                    DnsReply::Truncated => break,
+                    reply => return Ok(reply),
+                }
             }
         }
-        drop(udp);
 
-        // Truncated UDP response: fall back to TCP within the same deadline.
-        let mut stream = self
-            .connect_ip(target, deadline, TCP_DNS_RX_BUF, TCP_DNS_TX_BUF)
-            .await?;
+        let mut stream = self.connect_ip(target, deadline, 4096, 1024).await?;
         let mut tcp_req = Vec::with_capacity(query.len() + 2);
         tcp_req.extend_from_slice(&(query.len() as u16).to_be_bytes());
         tcp_req.extend_from_slice(&query);
 
         let tcp_exchange = async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             stream.write_all(&tcp_req).await?;
             let mut len_buf = [0u8; 2];
             stream.read_exact(&mut len_buf).await?;
-            let msg_len = u16::from_be_bytes(len_buf) as usize;
-            let mut msg = vec![0u8; msg_len];
+            let mut msg = vec![0u8; u16::from_be_bytes(len_buf) as usize];
             stream.read_exact(&mut msg).await?;
-            match parse_dns_response(&msg, id, name, qtype) {
-                Ok(DnsParseResult::Outcome(outcome)) => Ok(outcome),
-                Ok(DnsParseResult::Truncated) => {
-                    Err(io::Error::other("truncated TCP DNS response"))
-                }
-                Err(DnsParseError::Mismatch) => Err(io::Error::other("invalid DNS response")),
-                Err(DnsParseError::ServerError(e)) => Err(e),
-            }
+            parse_dns_response(&msg, id, name, qtype)
         };
-
         tokio::time::timeout_at(deadline, tcp_exchange)
             .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "i/o timeout"))?
+            .map_err(|_| timeout_err())?
     }
 }
 
 pub struct TunnelStream {
     tunnel: Arc<Tunnel>,
-    handle: Option<SocketHandle>,
+    handle: SocketHandle,
     remote: SocketAddr,
 }
 
@@ -727,31 +635,20 @@ impl TunnelStream {
     pub fn peer_addr(&self) -> SocketAddr {
         self.remote
     }
-
-    pub fn abort(&mut self) {
-        if let Some(h) = self.handle.take() {
-            let mut inner = self.tunnel.inner.lock().unwrap();
-            let sock = inner.sockets.get_mut::<tcp::Socket>(h);
-            sock.abort();
-            inner.sockets.remove(h);
-            self.tunnel.notify.notify_one();
-        }
-    }
 }
 
 impl Drop for TunnelStream {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            let mut inner = self.tunnel.inner.lock().unwrap();
-            let sock = inner.sockets.get_mut::<tcp::Socket>(h);
-            if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                inner.sockets.remove(h);
-            } else {
-                sock.close();
-                inner.reaping.push((h, Instant::now()));
-            }
-            self.tunnel.notify.notify_one();
+        let mut inner = self.tunnel.inner.lock().unwrap();
+        let sock = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
+            inner.sockets.remove(self.handle);
+        } else {
+            sock.close();
+            inner.reaping.push((self.handle, Instant::now()));
         }
+        drop(inner);
+        self.tunnel.notify.notify_one();
     }
 }
 
@@ -761,9 +658,6 @@ impl AsyncRead for TunnelStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(handle) = self.handle else {
-            return Poll::Ready(Ok(()));
-        };
         let mut inner = self.tunnel.inner.lock().unwrap();
         if inner.closed {
             return Poll::Ready(Err(io::Error::new(
@@ -771,7 +665,7 @@ impl AsyncRead for TunnelStream {
                 "tunnel closed",
             )));
         }
-        let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
+        let sock = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         if sock.can_recv() {
             let n = sock
                 .recv_slice(buf.initialize_unfilled())
@@ -795,9 +689,6 @@ impl AsyncWrite for TunnelStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Some(handle) = self.handle else {
-            return Poll::Ready(Err(io::Error::new(ErrorKind::BrokenPipe, "stream closed")));
-        };
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -805,7 +696,7 @@ impl AsyncWrite for TunnelStream {
         if inner.closed {
             return Poll::Ready(Err(io::Error::new(ErrorKind::BrokenPipe, "tunnel closed")));
         }
-        let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
+        let sock = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         if sock.can_send() {
             let n = sock
                 .send_slice(buf)
@@ -824,43 +715,34 @@ impl AsyncWrite for TunnelStream {
         Poll::Pending
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.tunnel.notify.notify_one();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(handle) = self.handle {
-            let mut inner = self.tunnel.inner.lock().unwrap();
-            let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
-            sock.close();
-            drop(inner);
-            self.tunnel.notify.notify_one();
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut inner = self.tunnel.inner.lock().unwrap();
+        inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
+        drop(inner);
+        self.tunnel.notify.notify_one();
         Poll::Ready(Ok(()))
     }
 }
 
 pub struct TunnelUdpSocket {
     tunnel: Arc<Tunnel>,
-    handle: Option<SocketHandle>,
+    handle: SocketHandle,
 }
 
 impl TunnelUdpSocket {
     pub async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<()> {
-        let handle = self
-            .handle
-            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "udp socket closed"))?;
         let ep = IpEndpoint::new(target.ip().into(), target.port());
         std::future::poll_fn(|cx| {
             let mut inner = self.tunnel.inner.lock().unwrap();
             if inner.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                )));
+                return Poll::Ready(Err(closed_err()));
             }
-            let sock = inner.sockets.get_mut::<udp::Socket>(handle);
+            let sock = inner.sockets.get_mut::<udp::Socket>(self.handle);
             if sock.can_send() {
                 let res = sock
                     .send_slice(data, ep)
@@ -876,24 +758,20 @@ impl TunnelUdpSocket {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let handle = self
-            .handle
-            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "udp socket closed"))?;
         std::future::poll_fn(|cx| {
             let mut inner = self.tunnel.inner.lock().unwrap();
             if inner.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                )));
+                return Poll::Ready(Err(closed_err()));
             }
-            let sock = inner.sockets.get_mut::<udp::Socket>(handle);
+            let sock = inner.sockets.get_mut::<udp::Socket>(self.handle);
             if sock.can_recv() {
                 let (n, meta) = sock
                     .recv_slice(buf)
                     .map_err(|e| io::Error::other(format!("udp recv: {e:?}")))?;
-                let addr = SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port);
-                return Poll::Ready(Ok((n, addr)));
+                return Poll::Ready(Ok((
+                    n,
+                    SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port),
+                )));
             }
             sock.register_recv_waker(cx.waker());
             Poll::Pending
@@ -904,11 +782,13 @@ impl TunnelUdpSocket {
 
 impl Drop for TunnelUdpSocket {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            let mut inner = self.tunnel.inner.lock().unwrap();
-            inner.sockets.remove(h);
-            self.tunnel.notify.notify_one();
-        }
+        self.tunnel
+            .inner
+            .lock()
+            .unwrap()
+            .sockets
+            .remove(self.handle);
+        self.tunnel.notify.notify_one();
     }
 }
 
@@ -926,10 +806,7 @@ impl TunnelTcpListener {
         let handle = {
             let mut inner = self.tunnel.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                ));
+                return Err(closed_err());
             }
             let mut sock = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF]),
@@ -942,21 +819,7 @@ impl TunnelTcpListener {
         };
         self.tunnel.notify.notify_one();
 
-        struct ListenGuard<'a> {
-            tunnel: &'a Arc<Tunnel>,
-            handle: Option<SocketHandle>,
-        }
-        impl Drop for ListenGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(h) = self.handle.take() {
-                    let mut inner = self.tunnel.inner.lock().unwrap();
-                    inner.sockets.remove(h);
-                    self.tunnel.notify.notify_one();
-                }
-            }
-        }
-
-        let mut guard = ListenGuard {
+        let mut guard = PendingTcpSocket {
             tunnel: &self.tunnel,
             handle: Some(handle),
         };
@@ -964,20 +827,14 @@ impl TunnelTcpListener {
         let remote = std::future::poll_fn(|cx| {
             let mut inner = self.tunnel.inner.lock().unwrap();
             if inner.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "tunnel closed",
-                )));
+                return Poll::Ready(Err(closed_err()));
             }
             let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
             match sock.state() {
-                tcp::State::Established | tcp::State::CloseWait => {
-                    let ep = sock
-                        .remote_endpoint()
-                        .map(|e| SocketAddr::new(e.addr.into(), e.port))
-                        .unwrap_or(self.addr);
-                    Poll::Ready(Ok(ep))
-                }
+                tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(sock
+                    .remote_endpoint()
+                    .map(|e| SocketAddr::new(e.addr.into(), e.port))
+                    .unwrap_or(self.addr))),
                 tcp::State::Closed => Poll::Ready(Err(io::Error::new(
                     ErrorKind::ConnectionAborted,
                     "listener closed",
@@ -991,13 +848,20 @@ impl TunnelTcpListener {
         })
         .await?;
 
-        let h = guard.handle.take().unwrap();
         Ok(TunnelStream {
             tunnel: Arc::clone(&self.tunnel),
-            handle: Some(h),
+            handle: guard.handle.take().unwrap(),
             remote,
         })
     }
+}
+
+fn closed_err() -> io::Error {
+    io::Error::new(ErrorKind::ConnectionAborted, "tunnel closed")
+}
+
+fn timeout_err() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, "i/o timeout")
 }
 
 fn bind_udp_socket() -> io::Result<(UdpSocket, bool)> {
@@ -1009,82 +873,46 @@ fn bind_udp_socket() -> io::Result<(UdpSocket, bool)> {
             .bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into())
             .is_ok()
     {
-        let std_sock: std::net::UdpSocket = sock.into();
-        return Ok((UdpSocket::from_std(std_sock)?, true));
+        return Ok((UdpSocket::from_std(sock.into())?, true));
     }
 
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
     sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
-    let std_sock: std::net::UdpSocket = sock.into();
-    Ok((UdpSocket::from_std(std_sock)?, false))
+    Ok((UdpSocket::from_std(sock.into())?, false))
 }
 
 fn to_udp_dest(dest: SocketAddr, udp_is_v6: bool) -> SocketAddr {
-    if udp_is_v6 {
-        match dest {
-            SocketAddr::V4(v4) => {
-                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-            }
-            v6 => v6,
+    match dest {
+        SocketAddr::V4(v4) if udp_is_v6 => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
         }
-    } else {
-        dest
+        other => other,
     }
 }
 
 fn normalize_udp_src(src: SocketAddr) -> SocketAddr {
     match src {
-        SocketAddr::V6(v6) => {
-            if let Some(v4) = v6.ip().to_ipv4_mapped() {
-                SocketAddr::new(IpAddr::V4(v4), v6.port())
-            } else {
-                SocketAddr::V6(v6)
-            }
-        }
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(src, |v4| SocketAddr::new(IpAddr::V4(v4), v6.port())),
         v4 => v4,
     }
 }
 
 fn ip_src_allowed(packet: &[u8], allowed: &[IpPrefix]) -> bool {
-    if packet.is_empty() {
-        return false;
-    }
-    let src = match packet[0] >> 4 {
-        4 if packet.len() >= 20 => IpAddr::V4(Ipv4Addr::new(
+    let src = match packet.first().map(|b| b >> 4) {
+        Some(4) if packet.len() >= 20 => IpAddr::V4(Ipv4Addr::new(
             packet[12], packet[13], packet[14], packet[15],
         )),
-        6 if packet.len() >= 40 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&packet[8..24]);
+        Some(6) if packet.len() >= 40 => {
+            let octets: [u8; 16] = packet[8..24].try_into().unwrap();
             IpAddr::V6(Ipv6Addr::from(octets))
         }
         _ => return false,
     };
-
-    allowed.iter().any(|p| prefix_contains(*p, src))
-}
-
-fn prefix_contains(prefix: IpPrefix, addr: IpAddr) -> bool {
-    match (prefix.addr, addr) {
-        (IpAddr::V4(net), IpAddr::V4(ip)) => {
-            if prefix.prefix_len == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - prefix.prefix_len);
-                (u32::from(net) & mask) == (u32::from(ip) & mask)
-            }
-        }
-        (IpAddr::V6(net), IpAddr::V6(ip)) => {
-            if prefix.prefix_len == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - prefix.prefix_len);
-                (u128::from(net) & mask) == (u128::from(ip) & mask)
-            }
-        }
-        _ => false,
-    }
+    allowed.iter().any(|p| p.contains(src))
 }
 
 async fn send_wg(
@@ -1094,12 +922,9 @@ async fn send_wg(
     kind: WgKind,
     profile_id: &str,
 ) {
-    let Some(ep) = endpoint else {
-        return;
-    };
+    let Some(ep) = endpoint else { return };
     let pkt: Packet<[u8]> = kind.into();
-    let dest = to_udp_dest(ep, udp_is_v6);
-    if let Err(err) = udp.send_to(pkt.as_ref(), dest).await {
+    if let Err(err) = udp.send_to(pkt.as_ref(), to_udp_dest(ep, udp_is_v6)).await {
         log::error(
             "WireGuard error",
             &[
@@ -1122,8 +947,7 @@ async fn reactor_loop(
     mut mtu_watcher: MtuWatcher,
     packet_pool: PacketBufPool<2048>,
 ) {
-    let recv_cap = (usize::from(mtu_watcher.get()) + 64).clamp(2048, 65535);
-    let mut recv_buf = vec![0u8; recv_cap];
+    let mut recv_buf = vec![0u8; (usize::from(mtu_watcher.get()) + 64).clamp(2048, 65535)];
     let mut endpoint = tunnel.inner.lock().unwrap().endpoint;
     let mut wg_timer = tokio::time::interval(Duration::from_millis(250));
     wg_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1133,7 +957,6 @@ async fn reactor_loop(
             break;
         }
 
-        // Apply pending endpoint / keepalive updates from ensure_endpoint.
         let ep_update = tunnel.inner.lock().unwrap().endpoint_changed.take();
         if let Some((new_ep, keepalive)) = ep_update {
             endpoint = Some(new_ep);
@@ -1145,29 +968,14 @@ async fn reactor_loop(
             }
         }
 
-        // Poll smoltcp and drain outbound IP packets into WireGuard.
         let (outbound, poll_delay) = {
             let now = tunnel.smol_now();
             let mut inner = tunnel.inner.lock().unwrap();
-            let StackInner {
-                ref mut device,
-                ref mut iface,
-                ref mut sockets,
-                ..
-            } = *inner;
-            iface.poll(now, device, sockets);
+            let inner = &mut *inner;
+            inner.iface.poll(now, &mut inner.device, &mut inner.sockets);
             inner.reap_sockets();
-            let StackInner {
-                ref mut device,
-                ref mut iface,
-                ref mut sockets,
-                ..
-            } = *inner;
-            let delay = iface.poll_delay(now, sockets);
-            let mut out = Vec::new();
-            while let Some(pkt) = device.tx_queue.pop_front() {
-                out.push(pkt);
-            }
+            let delay = inner.iface.poll_delay(now, &inner.sockets);
+            let out: Vec<Vec<u8>> = inner.device.tx_queue.drain(..).collect();
             (out, delay)
         };
 
@@ -1182,10 +990,7 @@ async fn reactor_loop(
 
         let smol_sleep = async {
             match poll_delay {
-                Some(d) => {
-                    let dur = Duration::from_micros(d.total_micros());
-                    tokio::time::sleep(dur).await;
-                }
+                Some(d) => tokio::time::sleep(Duration::from_micros(d.total_micros())).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -1193,72 +998,62 @@ async fn reactor_loop(
         tokio::select! {
             _ = tunnel.notify.notified() => {}
 
-            recv = udp.recv_from(&mut recv_buf) => {
-                match recv {
-                    Ok((n, src)) if n > 0 => {
-                        let src = normalize_udp_src(src);
-                        let mut pkt = packet_pool.get();
-                        pkt.buf_mut().clear();
-                        pkt.buf_mut().extend_from_slice(&recv_buf[..n]);
-                        let Ok(wg_kind) = pkt.try_into_wg() else {
-                            continue;
-                        };
-                        let is_handshake_resp = matches!(wg_kind, WgKind::HandshakeResp(_));
-                        match tunn.handle_incoming_packet(wg_kind) {
-                            TunnResult::Done => {
-                                // CookieReply is not peer-authenticated; never roam endpoint on Done.
-                            }
-                            TunnResult::WriteToNetwork(resp) => {
-                                endpoint = Some(src);
-                                tunnel.inner.lock().unwrap().endpoint = endpoint;
-                                send_wg(&udp, udp_is_v6, endpoint, resp, &tunnel.id).await;
-                                if is_handshake_resp {
-                                    let queued: Vec<WgKind> = tunn.get_queued_packets(&mut mtu_watcher).collect();
-                                    for q in queued {
-                                        send_wg(&udp, udp_is_v6, endpoint, q, &tunnel.id).await;
-                                    }
+            recv = udp.recv_from(&mut recv_buf) => match recv {
+                Ok((n, src)) if n > 0 => {
+                    let src = normalize_udp_src(src);
+                    let mut pkt = packet_pool.get();
+                    pkt.buf_mut().clear();
+                    pkt.buf_mut().extend_from_slice(&recv_buf[..n]);
+                    let Ok(wg_kind) = pkt.try_into_wg() else { continue };
+                    let is_handshake_resp = matches!(wg_kind, WgKind::HandshakeResp(_));
+                    match tunn.handle_incoming_packet(wg_kind) {
+                        TunnResult::Done | TunnResult::Err(_) => {}
+                        TunnResult::WriteToNetwork(resp) => {
+                            endpoint = Some(src);
+                            tunnel.inner.lock().unwrap().endpoint = endpoint;
+                            send_wg(&udp, udp_is_v6, endpoint, resp, &tunnel.id).await;
+                            if is_handshake_resp {
+                                let queued: Vec<WgKind> =
+                                    tunn.get_queued_packets(&mut mtu_watcher).collect();
+                                for q in queued {
+                                    send_wg(&udp, udp_is_v6, endpoint, q, &tunnel.id).await;
                                 }
                             }
-                            TunnResult::WriteToTunnel(ip_pkt) => {
-                                endpoint = Some(src);
-                                tunnel.inner.lock().unwrap().endpoint = endpoint;
-                                let bytes = ip_pkt.as_ref();
-                                if !bytes.is_empty() && ip_src_allowed(bytes, &allowed_ips) {
-                                    let mut inner = tunnel.inner.lock().unwrap();
-                                    inner.device.push_rx(bytes.to_vec());
-                                }
+                        }
+                        TunnResult::WriteToTunnel(ip_pkt) => {
+                            endpoint = Some(src);
+                            let mut inner = tunnel.inner.lock().unwrap();
+                            inner.endpoint = endpoint;
+                            let bytes = ip_pkt.as_ref();
+                            if ip_src_allowed(bytes, &allowed_ips)
+                                && inner.device.rx_queue.len() < MAX_DEVICE_QUEUE
+                            {
+                                inner.device.rx_queue.push_back(bytes.to_vec());
                             }
-                            TunnResult::Err(_) => {}
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        log::error(
-                            "WireGuard error",
-                            &[
-                                ("profile", serde_json::Value::String(tunnel.id.clone())),
-                                ("error", serde_json::Value::String(format!("udp recv: {err}"))),
-                            ],
-                        );
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
                 }
-            }
+                Ok(_) => {}
+                Err(err) => {
+                    log::error(
+                        "WireGuard error",
+                        &[
+                            ("profile", serde_json::Value::String(tunnel.id.clone())),
+                            ("error", serde_json::Value::String(format!("udp recv: {err}"))),
+                        ],
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
 
             _ = smol_sleep => {}
 
             _ = wg_timer.tick() => {
                 match tunn.update_timers() {
-                    Ok(Some(pkt)) => {
-                        send_wg(&udp, udp_is_v6, endpoint, pkt, &tunnel.id).await;
-                    }
-                    Ok(None) => {}
-                    Err(WireGuardError::ConnectionExpired) => {
-                        tunn.reset();
-                    }
-                    Err(_) => {}
+                    Ok(Some(pkt)) => send_wg(&udp, udp_is_v6, endpoint, pkt, &tunnel.id).await,
+                    Err(WireGuardError::ConnectionExpired) => tunn.reset(),
+                    Ok(None) | Err(_) => {}
                 }
-                // Periodically reap finished sockets even when idle.
                 tunnel.inner.lock().unwrap().reap_sockets();
             }
         }
@@ -1267,77 +1062,40 @@ async fn reactor_loop(
 
 // --- Minimal RFC 1035 in-tunnel DNS encoder/parser ---
 
-const DNS_TYPE_A: u16 = 1;
-const DNS_TYPE_AAAA: u16 = 28;
-const DNS_CLASS_IN: u16 = 1;
-
-enum DnsOutcome {
+enum DnsReply {
     Records(Vec<IpAddr>),
     NxDomain,
-}
-
-enum DnsParseResult {
-    Outcome(DnsOutcome),
     Truncated,
-}
-
-enum DnsParseError {
     Mismatch,
-    ServerError(io::Error),
 }
 
 fn is_domain_name(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    if len == 0 || len > 254 || (len == 254 && bytes[len - 1] != b'.') {
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() || trimmed.len() > 253 {
         return false;
     }
-    let mut last = b'.';
     let mut non_numeric = false;
-    let mut part_len = 0usize;
-    for &c in bytes {
-        match c {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                non_numeric = true;
-                part_len += 1;
-            }
-            b'0'..=b'9' => {
-                part_len += 1;
-            }
-            b'-' => {
-                if last == b'.' {
-                    return false;
-                }
-                non_numeric = true;
-                part_len += 1;
-            }
-            b'.' => {
-                if last == b'.' || last == b'-' || part_len == 0 || part_len > 63 {
-                    return false;
-                }
-                part_len = 0;
-            }
-            _ => return false,
+    for label in trimmed.split('.') {
+        let b = label.as_bytes();
+        if b.is_empty() || b.len() > 63 || b[0] == b'-' || b[b.len() - 1] == b'-' {
+            return false;
         }
-        last = c;
-    }
-    if last == b'-' || part_len > 63 {
-        return false;
+        for &c in b {
+            match c {
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' => non_numeric = true,
+                b'0'..=b'9' => {}
+                _ => return false,
+            }
+        }
     }
     non_numeric
 }
 
 fn encode_dns_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(name.len() + 20);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
-    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
-    for label in trimmed.split('.') {
+    let [hi, lo] = id.to_be_bytes();
+    out.extend_from_slice(&[hi, lo, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.strip_suffix('.').unwrap_or(name).split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid DNS label"));
         }
@@ -1351,36 +1109,23 @@ fn encode_dns_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
 }
 
 fn read_dns_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut name = String::new();
-    let mut pos = start;
-    let mut end_pos = None;
-    let mut jumps = 0;
-
+    let (mut name, mut pos, mut end_pos, mut jumps) = (String::new(), start, None, 0);
     loop {
-        if pos >= msg.len() {
-            return None;
-        }
-        let len = msg[pos];
+        let len = *msg.get(pos)?;
         if len == 0 {
-            let final_pos = end_pos.unwrap_or(pos + 1);
-            return Some((name, final_pos));
+            return Some((name, end_pos.unwrap_or(pos + 1)));
         }
         if len & 0xC0 == 0xC0 {
-            if pos + 1 >= msg.len() {
-                return None;
-            }
+            let next = *msg.get(pos + 1)?;
             jumps += 1;
             if jumps > 16 {
                 return None;
             }
-            if end_pos.is_none() {
-                end_pos = Some(pos + 2);
-            }
-            let ptr = (((len & 0x3F) as usize) << 8) | (msg[pos + 1] as usize);
-            if ptr >= msg.len() {
+            end_pos.get_or_insert(pos + 2);
+            pos = (((len & 0x3F) as usize) << 8) | (next as usize);
+            if pos >= msg.len() {
                 return None;
             }
-            pos = ptr;
             continue;
         }
         if len & 0xC0 != 0 {
@@ -1388,16 +1133,13 @@ fn read_dns_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
         }
         let l = len as usize;
         pos += 1;
-        if pos + l > msg.len() {
-            return None;
-        }
+        let label = std::str::from_utf8(msg.get(pos..pos + l)?).ok()?;
         if !name.is_empty() {
             name.push('.');
         }
         if name.len() + l > 255 {
             return None;
         }
-        let label = std::str::from_utf8(&msg[pos..pos + l]).ok()?;
         name.push_str(label);
         pos += l;
     }
@@ -1408,161 +1150,78 @@ fn parse_dns_response(
     expected_id: u16,
     expected_name: &str,
     expected_qtype: u16,
-) -> Result<DnsParseResult, DnsParseError> {
+) -> io::Result<DnsReply> {
     if msg.len() < 12 {
-        return Err(DnsParseError::Mismatch);
+        return Ok(DnsReply::Mismatch);
     }
     let id = u16::from_be_bytes([msg[0], msg[1]]);
     let flags = u16::from_be_bytes([msg[2], msg[3]]);
-    let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
     let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
 
-    let is_response = (flags & 0x8000) != 0;
-    let truncated = (flags & 0x0200) != 0;
-    let rcode = flags & 0x000F;
-
-    if !is_response || id != expected_id || qdcount != 1 {
-        return Err(DnsParseError::Mismatch);
+    if (flags & 0x8000) == 0 || id != expected_id || qdcount != 1 {
+        return Ok(DnsReply::Mismatch);
     }
 
-    let (qname, mut pos) = read_dns_name(msg, 12).ok_or(DnsParseError::Mismatch)?;
+    let Some((qname, mut pos)) = read_dns_name(msg, 12) else {
+        return Ok(DnsReply::Mismatch);
+    };
     if pos + 4 > msg.len() {
-        return Err(DnsParseError::Mismatch);
+        return Ok(DnsReply::Mismatch);
     }
     let qtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
     let qclass = u16::from_be_bytes([msg[pos + 2], msg[pos + 3]]);
     pos += 4;
 
-    let want_name = expected_name.strip_suffix('.').unwrap_or(expected_name);
-    if !qname.eq_ignore_ascii_case(want_name) || qtype != expected_qtype || qclass != DNS_CLASS_IN {
-        return Err(DnsParseError::Mismatch);
+    let want = expected_name.strip_suffix('.').unwrap_or(expected_name);
+    if !qname.eq_ignore_ascii_case(want) || qtype != expected_qtype || qclass != DNS_CLASS_IN {
+        return Ok(DnsReply::Mismatch);
+    }
+    if (flags & 0x0200) != 0 {
+        return Ok(DnsReply::Truncated);
     }
 
-    if truncated {
-        return Ok(DnsParseResult::Truncated);
-    }
-
-    match rcode {
-        3 => return Ok(DnsParseResult::Outcome(DnsOutcome::NxDomain)),
+    match flags & 0x000F {
+        3 => return Ok(DnsReply::NxDomain),
         0 => {}
-        2 => {
-            return Err(DnsParseError::ServerError(io::Error::other(
-                "DNS server failure",
-            )));
-        }
-        _ => {
-            return Err(DnsParseError::ServerError(io::Error::other(format!(
-                "DNS server error rcode={rcode}"
-            ))));
-        }
+        2 => return Err(io::Error::other("DNS server failure")),
+        rcode => return Err(io::Error::other(format!("DNS server error rcode={rcode}"))),
     }
 
     let mut addrs = Vec::new();
     for _ in 0..ancount {
-        let (_aname, next_pos) = read_dns_name(msg, pos)
-            .ok_or_else(|| DnsParseError::ServerError(io::Error::other("malformed DNS answer")))?;
+        let (_, next_pos) =
+            read_dns_name(msg, pos).ok_or_else(|| io::Error::other("malformed DNS answer"))?;
         pos = next_pos;
         if pos + 10 > msg.len() {
-            return Err(DnsParseError::ServerError(io::Error::other(
-                "truncated DNS answer",
-            )));
+            return Err(io::Error::other("truncated DNS answer"));
         }
         let rtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
         let rclass = u16::from_be_bytes([msg[pos + 2], msg[pos + 3]]);
-        let rdlength = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
+        let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
         pos += 10;
-        if pos + rdlength > msg.len() {
-            return Err(DnsParseError::ServerError(io::Error::other(
-                "truncated DNS rdata",
-            )));
-        }
+        let rdata = msg
+            .get(pos..pos + rdlen)
+            .ok_or_else(|| io::Error::other("truncated DNS rdata"))?;
         if rclass == DNS_CLASS_IN && rtype == expected_qtype {
-            if rtype == DNS_TYPE_A && rdlength == 4 {
-                addrs.push(IpAddr::V4(Ipv4Addr::new(
-                    msg[pos],
-                    msg[pos + 1],
-                    msg[pos + 2],
-                    msg[pos + 3],
-                )));
-            } else if rtype == DNS_TYPE_AAAA && rdlength == 16 {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&msg[pos..pos + 16]);
-                addrs.push(IpAddr::V6(Ipv6Addr::from(octets)));
+            match (rtype, rdata) {
+                (DNS_TYPE_A, [a, b, c, d]) => addrs.push(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
+                (DNS_TYPE_AAAA, bytes) if bytes.len() == 16 => {
+                    let octets: [u8; 16] = bytes.try_into().unwrap();
+                    addrs.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                _ => {}
             }
         }
-        pos += rdlength;
+        pos += rdlen;
     }
 
-    Ok(DnsParseResult::Outcome(DnsOutcome::Records(addrs)))
-}
-
-/// Helper to build an authoritative DNS response for tests.
-pub fn build_dns_response(query: &[u8], answers: &[(u16, IpAddr)]) -> Option<Vec<u8>> {
-    if query.len() < 12 {
-        return None;
-    }
-    let id = u16::from_be_bytes([query[0], query[1]]);
-    let rd = u16::from_be_bytes([query[2], query[3]]) & 0x0100;
-    let (_qname, q_end) = read_dns_name(query, 12)?;
-    if q_end + 4 > query.len() {
-        return None;
-    }
-    let qtype = u16::from_be_bytes([query[q_end], query[q_end + 1]]);
-    let matching: Vec<IpAddr> = answers
-        .iter()
-        .filter_map(|&(t, ip)| (t == qtype).then_some(ip))
-        .collect();
-
-    let mut out = Vec::with_capacity(query.len() + matching.len() * 28);
-    out.extend_from_slice(&id.to_be_bytes());
-    let flags: u16 = 0x8480 | rd; // QR=1, AA=1, RA=1
-    out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&(matching.len() as u16).to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&query[12..q_end + 4]);
-
-    for ip in matching {
-        // Pointer to question name at offset 12 (0xC00C).
-        out.extend_from_slice(&[0xC0, 0x0C]);
-        match ip {
-            IpAddr::V4(v4) => {
-                out.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
-                out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-                out.extend_from_slice(&60u32.to_be_bytes());
-                out.extend_from_slice(&4u16.to_be_bytes());
-                out.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                out.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
-                out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-                out.extend_from_slice(&60u32.to_be_bytes());
-                out.extend_from_slice(&16u16.to_be_bytes());
-                out.extend_from_slice(&v6.octets());
-            }
-        }
-    }
-    Some(out)
-}
-
-/// Extracts the question (name, qtype) from a raw DNS query packet (for tests).
-pub fn parse_dns_question(query: &[u8]) -> Option<(String, u16)> {
-    if query.len() < 12 {
-        return None;
-    }
-    let (name, end) = read_dns_name(query, 12)?;
-    if end + 4 > query.len() {
-        return None;
-    }
-    let qtype = u16::from_be_bytes([query[end], query[end + 1]]);
-    Some((name, qtype))
+    Ok(DnsReply::Records(addrs))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test(flavor = "current_thread")]
     async fn real_wireguard_tunnel_tcp_echo_and_half_close() {
@@ -1574,7 +1233,6 @@ mod tests {
         let index_table = IndexTable::from_os_rng();
         let pool = PacketBufPool::<2048>::new(8);
 
-        // Server-side peer config (no initial endpoint; learns client via roaming).
         let server_cfg = ProfileConfig {
             id: "server".into(),
             private_key: server_priv.to_bytes(),
@@ -1630,7 +1288,6 @@ mod tests {
             .await
             .unwrap();
         stream.write_all(b"hello over wireguard!").await.unwrap();
-        // Half-close client write side while still reading server echo.
         stream.shutdown().await.unwrap();
 
         let mut reply = Vec::new();
