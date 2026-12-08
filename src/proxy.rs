@@ -1129,6 +1129,7 @@ pub async fn serve_proxy_listener(
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
                 .max_buf_size(64 << 10)
+                .half_close(true)
                 .keep_alive(true)
                 .serve_connection(io, svc)
                 .with_upgrades();
