@@ -1202,7 +1202,6 @@ async fn slow_active_write_survives_half_close_deadline() {
 
     let (arm_tx, mut arm_rx) = watch::channel(false);
     let (_stop_tx, mut stop_rx) = watch::channel(false);
-    let activity = Arc::new(|| {});
 
     let payload = vec![b'x'; 16 << 10];
 
@@ -1214,7 +1213,7 @@ async fn slow_active_write_survives_half_close_deadline() {
             &mut arm_rx,
             &mut stop_rx,
             &mut None,
-            &activity,
+            &|| {},
         )
         .await
         .is_ok()

@@ -417,35 +417,45 @@ impl Tunnel {
             handle: Some(handle),
         };
 
-        let connect_fut = std::future::poll_fn(|cx| {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Poll::Ready(Err(closed_err()));
-            }
-            let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
-            match sock.state() {
-                tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(())),
-                tcp::State::Closed => Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionRefused,
-                    "connection refused",
-                ))),
-                _ => {
-                    sock.register_send_waker(cx.waker());
-                    sock.register_recv_waker(cx.waker());
-                    Poll::Pending
-                }
-            }
-        });
-
-        tokio::time::timeout_at(deadline, connect_fut)
-            .await
-            .map_err(|_| timeout_err())??;
+        tokio::time::timeout_at(
+            deadline,
+            self.wait_tcp_established(handle, ErrorKind::ConnectionRefused, "connection refused"),
+        )
+        .await
+        .map_err(|_| timeout_err())??;
 
         Ok(TunnelStream {
             tunnel: Arc::clone(self),
             handle: guard.handle.take().unwrap(),
             remote,
         })
+    }
+
+    async fn wait_tcp_established(
+        &self,
+        handle: SocketHandle,
+        closed_kind: ErrorKind,
+        closed_msg: &'static str,
+    ) -> io::Result<Option<SocketAddr>> {
+        std::future::poll_fn(|cx| {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Poll::Ready(Err(closed_err()));
+            }
+            let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
+            match sock.state() {
+                tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(sock
+                    .remote_endpoint()
+                    .map(|e| SocketAddr::new(e.addr.into(), e.port)))),
+                tcp::State::Closed => Poll::Ready(Err(io::Error::new(closed_kind, closed_msg))),
+                _ => {
+                    sock.register_send_waker(cx.waker());
+                    sock.register_recv_waker(cx.waker());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
     }
 
     /// Binds a UDP socket inside this userspace tunnel (used for in-tunnel DNS and tests).
@@ -824,29 +834,11 @@ impl TunnelTcpListener {
             handle: Some(handle),
         };
 
-        let remote = std::future::poll_fn(|cx| {
-            let mut inner = self.tunnel.inner.lock().unwrap();
-            if inner.closed {
-                return Poll::Ready(Err(closed_err()));
-            }
-            let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
-            match sock.state() {
-                tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(sock
-                    .remote_endpoint()
-                    .map(|e| SocketAddr::new(e.addr.into(), e.port))
-                    .unwrap_or(self.addr))),
-                tcp::State::Closed => Poll::Ready(Err(io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "listener closed",
-                ))),
-                _ => {
-                    sock.register_recv_waker(cx.waker());
-                    sock.register_send_waker(cx.waker());
-                    Poll::Pending
-                }
-            }
-        })
-        .await?;
+        let remote = self
+            .tunnel
+            .wait_tcp_established(handle, ErrorKind::ConnectionAborted, "listener closed")
+            .await?
+            .unwrap_or(self.addr);
 
         Ok(TunnelStream {
             tunnel: Arc::clone(&self.tunnel),

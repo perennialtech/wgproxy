@@ -735,8 +735,8 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
-    FA: Fn() + Send + Sync + 'static,
-    FT: Fn(&'static str) + Send + Sync + 'static,
+    FA: Fn() + Send + Sync,
+    FT: Fn(&'static str) + Send + Sync,
 {
     let (client_r, client_w) = tokio::io::split(client);
     let (upstream_r, upstream_w) = tokio::io::split(upstream);
@@ -744,71 +744,74 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
     let (c2u_arm_tx, c2u_arm_rx) = watch::channel(false);
     let (u2c_arm_tx, u2c_arm_rx) = watch::channel(false);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let on_activity = Arc::new(on_activity);
-    let on_timeout = Arc::new(on_timeout);
 
     let c2u = copy_direction(
         "client_to_upstream",
         client_r,
         initial_client_bytes,
         upstream_w,
-        idle_timeout,
-        c2u_arm_rx,
-        u2c_arm_tx,
-        stop_tx.clone(),
-        stop_rx.clone(),
-        abort.clone(),
-        Arc::clone(&on_activity),
-        Arc::clone(&on_timeout),
+        RelaySignals {
+            idle_timeout,
+            arm_rx: c2u_arm_rx,
+            opp_arm_tx: u2c_arm_tx,
+            stop_tx: stop_tx.clone(),
+            stop_rx: stop_rx.clone(),
+            abort: abort.clone(),
+        },
+        &on_activity,
+        &on_timeout,
     );
     let u2c = copy_direction(
         "upstream_to_client",
         upstream_r,
         Bytes::new(),
         client_w,
-        idle_timeout,
-        u2c_arm_rx,
-        c2u_arm_tx,
-        stop_tx,
-        stop_rx,
-        abort,
-        on_activity,
-        on_timeout,
+        RelaySignals {
+            idle_timeout,
+            arm_rx: u2c_arm_rx,
+            opp_arm_tx: c2u_arm_tx,
+            stop_tx,
+            stop_rx,
+            abort,
+        },
+        &on_activity,
+        &on_timeout,
     );
 
     let _ = tokio::join!(c2u, u2c);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn copy_direction<R, W, FA, FT>(
+struct RelaySignals {
+    idle_timeout: Duration,
+    arm_rx: watch::Receiver<bool>,
+    opp_arm_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    abort: Option<watch::Receiver<bool>>,
+}
+
+async fn copy_direction<R, W>(
     direction: &'static str,
     mut reader: R,
     initial: Bytes,
     mut writer: W,
-    idle_timeout: Duration,
-    mut arm_rx: watch::Receiver<bool>,
-    opp_arm_tx: watch::Sender<bool>,
-    stop_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
-    mut abort: Option<watch::Receiver<bool>>,
-    on_activity: Arc<FA>,
-    on_timeout: Arc<FT>,
+    mut sig: RelaySignals,
+    on_activity: &(impl Fn() + Send + Sync),
+    on_timeout: &(impl Fn(&'static str) + Send + Sync),
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    FA: Fn() + Send + Sync + 'static,
-    FT: Fn(&'static str) + Send + Sync + 'static,
 {
     let res: Result<(), RelayErr> = async {
         if !initial.is_empty() {
             write_bounded_with_idle(
                 &mut writer,
                 &initial,
-                idle_timeout,
-                &mut arm_rx,
-                &mut stop_rx,
-                &mut abort,
-                &on_activity,
+                sig.idle_timeout,
+                &mut sig.arm_rx,
+                &mut sig.stop_rx,
+                &mut sig.abort,
+                on_activity,
             )
             .await?;
         }
@@ -817,26 +820,26 @@ async fn copy_direction<R, W, FA, FT>(
         loop {
             let n = race_relay_io(
                 reader.read(&mut buf),
-                idle_timeout,
-                &mut arm_rx,
-                &mut stop_rx,
-                &mut abort,
+                sig.idle_timeout,
+                &mut sig.arm_rx,
+                &mut sig.stop_rx,
+                &mut sig.abort,
             )
             .await?;
             if n == 0 {
                 writer.shutdown().await.map_err(|_| RelayErr::Io)?;
-                let _ = opp_arm_tx.send(true);
+                let _ = sig.opp_arm_tx.send(true);
                 return Ok(());
             }
             on_activity();
             write_bounded_with_idle(
                 &mut writer,
                 &buf[..n],
-                idle_timeout,
-                &mut arm_rx,
-                &mut stop_rx,
-                &mut abort,
-                &on_activity,
+                sig.idle_timeout,
+                &mut sig.arm_rx,
+                &mut sig.stop_rx,
+                &mut sig.abort,
+                on_activity,
             )
             .await?;
         }
@@ -847,7 +850,7 @@ async fn copy_direction<R, W, FA, FT>(
         if matches!(err, RelayErr::Timeout) {
             on_timeout(direction);
         }
-        let _ = stop_tx.send(true);
+        let _ = sig.stop_tx.send(true);
     }
 }
 
@@ -905,11 +908,11 @@ pub async fn write_bounded_with_idle<W, FA>(
     arm_rx: &mut watch::Receiver<bool>,
     stop_rx: &mut watch::Receiver<bool>,
     abort: &mut Option<watch::Receiver<bool>>,
-    on_activity: &Arc<FA>,
+    on_activity: &FA,
 ) -> Result<(), RelayErr>
 where
     W: AsyncWrite + Unpin,
-    FA: Fn() + Send + Sync + 'static,
+    FA: Fn() + Send + Sync,
 {
     let mut written = 0;
     while written < data.len() {

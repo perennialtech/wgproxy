@@ -313,6 +313,18 @@ impl Profile {
             .await
             .map_err(|e| format!("health request: {e}"))?;
 
+        async fn probe<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+            stream: S,
+            host: &str,
+            path: &str,
+            timeout: Duration,
+        ) -> Result<u16, String> {
+            tokio::time::timeout(timeout, http1_get_status(stream, host, path))
+                .await
+                .map_err(|_| "health request: i/o timeout".to_string())?
+                .map_err(|e| format!("health request: {e}"))
+        }
+
         let status = if parsed.scheme == "https" {
             let server_name = ServerName::try_from(parsed.host.clone())
                 .map_err(|e| format!("health request: invalid TLS server name: {e}"))?;
@@ -324,21 +336,15 @@ impl Profile {
             .await
             .map_err(|_| "health request: TLS handshake timeout".to_string())?
             .map_err(|e| format!("health request: TLS handshake: {e}"))?;
-            tokio::time::timeout(
+            probe(
+                tls_stream,
+                &parsed.host_header,
+                &parsed.path_and_query,
                 rem(),
-                http1_get_status(tls_stream, &parsed.host_header, &parsed.path_and_query),
             )
-            .await
-            .map_err(|_| "health request: i/o timeout".to_string())?
-            .map_err(|e| format!("health request: {e}"))?
+            .await?
         } else {
-            tokio::time::timeout(
-                rem(),
-                http1_get_status(stream, &parsed.host_header, &parsed.path_and_query),
-            )
-            .await
-            .map_err(|_| "health request: i/o timeout".to_string())?
-            .map_err(|e| format!("health request: {e}"))?
+            probe(stream, &parsed.host_header, &parsed.path_and_query, rem()).await?
         };
 
         if status != 204 {
