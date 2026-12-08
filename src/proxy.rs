@@ -607,19 +607,16 @@ async fn handle_http_forward(
         .version(Version::HTTP_11);
 
     for (name, value) in &parts.headers {
-        if name == http::header::HOST || is_hop_by_hop(&parts.headers, name) {
-            continue;
-        }
-        if name == http::header::TE {
-            if value
-                .to_str()
-                .is_ok_and(|v| v.eq_ignore_ascii_case("trailers"))
-            {
-                out_builder = out_builder.header(name, value);
-            }
+        if name == http::header::HOST
+            || name == http::header::TE
+            || is_hop_by_hop(&parts.headers, name)
+        {
             continue;
         }
         out_builder = out_builder.header(name, value);
+    }
+    if header_has_token(&parts.headers, http::header::TE, "trailers") {
+        out_builder = out_builder.header(http::header::TE, "trailers");
     }
     if let Ok(host_val) = HeaderValue::from_str(&parsed.host_header) {
         out_builder = out_builder.header(http::header::HOST, host_val);
@@ -647,7 +644,7 @@ async fn handle_http_forward(
         _ = wait_true(&mut force_rx) => {
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "proxy shutting down");
         }
-        res = profile.send_http(&destination, out_req, Arc::new(req_done_rx)) => res,
+        res = profile.send_http(&destination, out_req, req_done_rx) => res,
     };
 
     let (resp, mut pool_return) = match send_res {

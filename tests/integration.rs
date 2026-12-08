@@ -657,11 +657,11 @@ async fn limits_streaming_trailers_and_draining() {
     let (st1, _, _, _) = first_task.await.unwrap();
     assert_eq!(st1, StatusCode::OK);
 
-    // 4 MiB streaming response + chunked response trailer (RFC 9110 TE: trailers).
+    // 4 MiB streaming response + chunked response trailer (RFC 9110 Connection: TE + TE: trailers).
     let (st_stream, _, body, trailers) = http_get_via_proxy(
         proxy_addr,
         "http://only-in-tunnel.invalid:8081/stream",
-        &[("TE", "trailers")],
+        &[("Connection", "TE"), ("TE", "trailers")],
     )
     .await;
     assert_eq!(st_stream, StatusCode::OK);

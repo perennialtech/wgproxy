@@ -8,7 +8,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::watch;
 
 pub(crate) async fn wait_true(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&v| v).await;
+    if rx.wait_for(|&v| v).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Sends a minimal HTTP/1.1 GET with `Connection: close` and returns the status code.
@@ -31,10 +33,13 @@ where
         .map_err(|e| format!("flush request: {e}"))?;
 
     let mut line = String::new();
-    BufReader::new(stream.take(512))
+    BufReader::with_capacity(512, stream.take(512))
         .read_line(&mut line)
         .await
         .map_err(|e| format!("read response: {e}"))?;
+    if !line.ends_with('\n') {
+        return Err(format!("incomplete status line: {}", line.trim()));
+    }
 
     let mut parts = line.split_whitespace();
     let proto = parts.next().unwrap_or("");

@@ -362,7 +362,7 @@ impl Profile {
         self: &Arc<Self>,
         dest: &str,
         mut req: Request<ProxyBoxBody>,
-        req_body_done: Arc<watch::Receiver<bool>>,
+        req_body_done: watch::Receiver<bool>,
     ) -> Result<(Response<hyper::body::Incoming>, PooledConnReturn), UpstreamError> {
         for attempt in 0..2 {
             let mut sender = if attempt == 0 {

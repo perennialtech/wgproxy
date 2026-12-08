@@ -234,8 +234,10 @@ pub struct ParsedUrl {
 
 /// Validates an absolute HTTP or HTTPS URL (no credentials, no fragment, valid authority).
 pub fn parse_http_url(raw: &str, allow_https: bool) -> Result<ParsedUrl, String> {
-    if raw.contains('#') {
-        return Err("URL must not contain a fragment".to_string());
+    if raw.contains('#') || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(
+            "URL must not contain control characters, whitespace, or a fragment".to_string(),
+        );
     }
     let (scheme, rest) = raw
         .split_once("://")
@@ -251,8 +253,6 @@ pub fn parse_http_url(raw: &str, allow_https: bool) -> Result<ParsedUrl, String>
     };
     let path_and_query = if suffix.starts_with('?') {
         format!("/{suffix}")
-    } else if suffix.is_empty() {
-        "/".to_string()
     } else {
         suffix.to_string()
     };
