@@ -425,7 +425,7 @@ impl Profile {
                     }
                     Err(SendAttemptError::Retryable(returned_req)) => {
                         // Pooled keep-alive socket died before writing the request; retry on fresh dial.
-                        req = returned_req;
+                        req = *returned_req;
                     }
                     Err(SendAttemptError::Fatal(err)) => return Err(err),
                 }
@@ -512,7 +512,7 @@ impl Drop for PooledConnReturn {
 }
 
 enum SendAttemptError {
-    Retryable(Request<ProxyBoxBody>),
+    Retryable(Box<Request<ProxyBoxBody>>),
     Fatal(UpstreamError),
 }
 
@@ -541,7 +541,7 @@ async fn send_with_header_timeout(
             Ok(resp) => Ok(resp),
             Err(mut try_err) => {
                 if let Some(req_back) = try_err.take_message() {
-                    Err(SendAttemptError::Retryable(req_back))
+                    Err(SendAttemptError::Retryable(Box::new(req_back)))
                 } else {
                     Err(SendAttemptError::Fatal(UpstreamError::from_hyper(try_err.into_error())))
                 }
