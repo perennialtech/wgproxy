@@ -19,7 +19,9 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
@@ -93,10 +95,19 @@ impl TxToken for VirtualTxToken<'_> {
 }
 
 impl Device for VirtualIpDevice {
-    type RxToken<'a> = VirtualRxToken where Self: 'a;
-    type TxToken<'a> = VirtualTxToken<'a> where Self: 'a;
+    type RxToken<'a>
+        = VirtualRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = VirtualTxToken<'a>
+    where
+        Self: 'a;
 
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
         Some((VirtualRxToken(pkt), VirtualTxToken(&mut self.tx_queue)))
     }
@@ -370,8 +381,8 @@ impl Tunnel {
         timeout: Duration,
     ) -> io::Result<TunnelStream> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let (host, port) = parse_authority(address)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let (host, port) =
+            parse_authority(address).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
 
         let targets = if let Ok(ip) = host.parse::<IpAddr>() {
             if ip.is_ipv6() && !self.ipv6 {
@@ -432,7 +443,10 @@ impl Tunnel {
         let handle = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(ErrorKind::ConnectionAborted, "tunnel closed"));
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "tunnel closed",
+                ));
             }
             let local_port = inner.alloc_ephemeral_port();
             let mut sock = tcp::Socket::new(
@@ -518,7 +532,10 @@ impl Tunnel {
         let handle = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(ErrorKind::ConnectionAborted, "tunnel closed"));
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "tunnel closed",
+                ));
             }
             let endpoint = match bind_addr {
                 Some(sa) => IpListenEndpoint {
@@ -563,7 +580,10 @@ impl Tunnel {
         deadline: tokio::time::Instant,
     ) -> io::Result<Vec<IpAddr>> {
         if !is_domain_name(host) {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid domain name"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid domain name",
+            ));
         }
 
         if !self.ipv6 {
@@ -627,8 +647,8 @@ impl Tunnel {
                         return Err(io::Error::new(ErrorKind::NotFound, "no such host"));
                     }
                     Err(e) => {
-                        let timed_out_total =
-                            e.kind() == ErrorKind::TimedOut && tokio::time::Instant::now() >= deadline;
+                        let timed_out_total = e.kind() == ErrorKind::TimedOut
+                            && tokio::time::Instant::now() >= deadline;
                         last_err = e;
                         if timed_out_total {
                             return Err(last_err);
@@ -657,11 +677,12 @@ impl Tunnel {
 
         let mut resp_buf = [0u8; 1280];
         loop {
-            let (n, src) = match tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf)).await {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout")),
-            };
+            let (n, src) =
+                match tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf)).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout")),
+                };
             if src != target {
                 continue;
             }
@@ -692,7 +713,9 @@ impl Tunnel {
             stream.read_exact(&mut msg).await?;
             match parse_dns_response(&msg, id, name, qtype) {
                 Ok(DnsParseResult::Outcome(outcome)) => Ok(outcome),
-                Ok(DnsParseResult::Truncated) => Err(io::Error::other("truncated TCP DNS response")),
+                Ok(DnsParseResult::Truncated) => {
+                    Err(io::Error::other("truncated TCP DNS response"))
+                }
                 Err(DnsParseError::Mismatch) => Err(io::Error::other("invalid DNS response")),
                 Err(DnsParseError::ServerError(e)) => Err(e),
             }
@@ -783,20 +806,14 @@ impl AsyncWrite for TunnelStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let Some(handle) = self.handle else {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "stream closed",
-            )));
+            return Poll::Ready(Err(io::Error::new(ErrorKind::BrokenPipe, "stream closed")));
         };
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let mut inner = self.tunnel.inner.lock().unwrap();
         if inner.closed {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "tunnel closed",
-            )));
+            return Poll::Ready(Err(io::Error::new(ErrorKind::BrokenPipe, "tunnel closed")));
         }
         let sock = inner.sockets.get_mut::<tcp::Socket>(handle);
         if sock.can_send() {
@@ -919,7 +936,10 @@ impl TunnelTcpListener {
         let handle = {
             let mut inner = self.tunnel.inner.lock().unwrap();
             if inner.closed {
-                return Err(io::Error::new(ErrorKind::ConnectionAborted, "tunnel closed"));
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "tunnel closed",
+                ));
             }
             let mut sock = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF]),
@@ -1041,9 +1061,9 @@ fn ip_src_allowed(packet: &[u8], allowed: &[IpPrefix]) -> bool {
         return false;
     }
     let src = match packet[0] >> 4 {
-        4 if packet.len() >= 20 => {
-            IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]))
-        }
+        4 if packet.len() >= 20 => IpAddr::V4(Ipv4Addr::new(
+            packet[12], packet[13], packet[14], packet[15],
+        )),
         6 if packet.len() >= 40 => {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&packet[8..24]);
@@ -1094,7 +1114,10 @@ async fn send_wg(
             "WireGuard error",
             &[
                 ("profile", serde_json::Value::String(profile_id.to_string())),
-                ("error", serde_json::Value::String(format!("udp send: {err}"))),
+                (
+                    "error",
+                    serde_json::Value::String(format!("udp send: {err}")),
+                ),
             ],
         );
     }

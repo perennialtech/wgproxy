@@ -106,7 +106,8 @@ impl Gateway {
     }
 
     pub fn note_activity(&self) {
-        self.last_activity_ns.store(unix_now_ns(), Ordering::Relaxed);
+        self.last_activity_ns
+            .store(unix_now_ns(), Ordering::Relaxed);
     }
 
     pub fn last_activity_ns(&self) -> i64 {
@@ -669,7 +670,10 @@ async fn handle_http_forward(
             continue;
         }
         if lower == "te" {
-            if value.to_str().is_ok_and(|v| v.eq_ignore_ascii_case("trailers")) {
+            if value
+                .to_str()
+                .is_ok_and(|v| v.eq_ignore_ascii_case("trailers"))
+            {
                 out_builder = out_builder.header(name, value);
             }
             continue;
@@ -1100,7 +1104,10 @@ pub async fn handle_admin_request(
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBoxBody>, std::convert::Infallible> {
     if req.method() != Method::GET {
-        return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
+        return Ok(text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
     }
 
     match req.uri().path() {

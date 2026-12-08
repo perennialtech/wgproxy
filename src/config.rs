@@ -215,10 +215,12 @@ pub fn parse_authority(address: &str) -> Result<(String, u16), String> {
     if host.is_empty() {
         return Err("expected a nonempty host and explicit port".to_string());
     }
-    if host
-        .bytes()
-        .any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'?' | b'#' | b'@' | b'\\' | b'%'))
-    {
+    if host.bytes().any(|b| {
+        matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'?' | b'#' | b'@' | b'\\' | b'%'
+        )
+    }) {
         return Err("invalid destination host".to_string());
     }
     if host.contains(':') {
@@ -356,8 +358,8 @@ pub struct ProfileConfig {
 }
 
 pub fn load_configs(directory: &Path) -> Result<Vec<ProfileConfig>, String> {
-    let entries = fs::read_dir(directory)
-        .map_err(|e| format!("read configuration directory: {e}"))?;
+    let entries =
+        fs::read_dir(directory).map_err(|e| format!("read configuration directory: {e}"))?;
 
     let mut names = Vec::new();
     for entry in entries {
@@ -372,8 +374,8 @@ pub fn load_configs(directory: &Path) -> Result<Vec<ProfileConfig>, String> {
     let mut configs = Vec::with_capacity(names.len());
     for (name, path) in names {
         let file = fs::File::open(&path).map_err(|e| format!("open {name}: {e}"))?;
-        let mut config = parse_config(std::io::BufReader::new(file))
-            .map_err(|e| format!("{name}: {e}"))?;
+        let mut config =
+            parse_config(std::io::BufReader::new(file)).map_err(|e| format!("{name}: {e}"))?;
         let id = name.strip_suffix(".conf").unwrap_or("");
         if id.is_empty() {
             return Err("configuration filename must have a nonempty profile ID".to_string());
@@ -481,8 +483,10 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
     let mut has_ipv4 = false;
     let mut has_ipv6 = false;
     for value in &fields["Interface.Address"] {
-        let prefix = parse_ip_prefix(value).ok_or_else(|| "invalid Interface.Address".to_string())?;
-        if is_ipv4_mapped(prefix.addr) || prefix.addr.is_unspecified() || prefix.addr.is_multicast() {
+        let prefix =
+            parse_ip_prefix(value).ok_or_else(|| "invalid Interface.Address".to_string())?;
+        if is_ipv4_mapped(prefix.addr) || prefix.addr.is_unspecified() || prefix.addr.is_multicast()
+        {
             return Err("invalid Interface.Address".to_string());
         }
         addresses.push(prefix.addr);
@@ -505,7 +509,9 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
     }
 
     if !has_ipv4 || !full_ipv4 {
-        return Err("an IPv4 interface address and 0.0.0.0/0 in AllowedIPs are required".to_string());
+        return Err(
+            "an IPv4 interface address and 0.0.0.0/0 in AllowedIPs are required".to_string(),
+        );
     }
 
     let ipv6 = has_ipv6 && full_ipv6;
@@ -515,9 +521,9 @@ pub fn parse_config<R: BufRead>(reader: R) -> Result<ProfileConfig, String> {
         if value.contains('%') {
             return Err("Interface.DNS entries must be unscoped unicast IP addresses".to_string());
         }
-        let addr: IpAddr = value
-            .parse()
-            .map_err(|_| "Interface.DNS entries must be unscoped unicast IP addresses".to_string())?;
+        let addr: IpAddr = value.parse().map_err(|_| {
+            "Interface.DNS entries must be unscoped unicast IP addresses".to_string()
+        })?;
         if addr.is_unspecified() || addr.is_multicast() || is_ipv4_mapped(addr) {
             return Err("Interface.DNS entries must be unscoped unicast IP addresses".to_string());
         }
@@ -691,7 +697,10 @@ mod tests {
         assert_eq!(cfg.mtu, 1420);
         assert_eq!(cfg.keepalive, 25);
 
-        let dual = sample_config().replace("Address = 10.2.0.2/32", "Address = 10.2.0.2/32, fd00::2/128");
+        let dual = sample_config().replace(
+            "Address = 10.2.0.2/32",
+            "Address = 10.2.0.2/32, fd00::2/128",
+        );
         let cfg = parse_config(Cursor::new(dual)).expect("valid dual-stack config");
         assert!(cfg.ipv6);
     }
@@ -702,14 +711,20 @@ mod tests {
         let cases = [
             (
                 "command",
-                sample_config().replace("DNS = 10.2.0.1", "DNS = 10.2.0.1\nPostUp = touch /tmp/unsafe"),
+                sample_config().replace(
+                    "DNS = 10.2.0.1",
+                    "DNS = 10.2.0.1\nPostUp = touch /tmp/unsafe",
+                ),
             ),
             ("second peer", format!("{}[Peer]\n", sample_config())),
             (
                 "bad key",
                 sample_config().replace(&format!("PrivateKey = {key}"), "PrivateKey = not-a-key"),
             ),
-            ("split tunnel", sample_config().replace("0.0.0.0/0, ::/0", "10.0.0.0/8")),
+            (
+                "split tunnel",
+                sample_config().replace("0.0.0.0/0, ::/0", "10.0.0.0/8"),
+            ),
             (
                 "fixed port",
                 sample_config().replace("DNS = 10.2.0.1", "DNS = 10.2.0.1\nListenPort = 51820"),
@@ -718,8 +733,14 @@ mod tests {
                 "IPv6 DNS without IPv6",
                 sample_config().replace("DNS = 10.2.0.1", "DNS = fd00::1"),
             ),
-            ("missing DNS", sample_config().replace("DNS = 10.2.0.1\n", "")),
-            ("bad endpoint", sample_config().replace("127.0.0.1:51820", "127.0.0.1:0")),
+            (
+                "missing DNS",
+                sample_config().replace("DNS = 10.2.0.1\n", ""),
+            ),
+            (
+                "bad endpoint",
+                sample_config().replace("127.0.0.1:51820", "127.0.0.1:0"),
+            ),
         ];
 
         for (name, input) in cases {
@@ -758,7 +779,10 @@ mod tests {
             "bad host:80",
             "[fe80::1%eth0]:80",
         ] {
-            assert!(parse_authority(invalid).is_err(), "expected invalid: {invalid}");
+            assert!(
+                parse_authority(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
         }
     }
 

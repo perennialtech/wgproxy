@@ -20,30 +20,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: |
-          go tool golangci-lint fmt
-          git diff --exit-code
+        run: cargo fmt --all -- --check
 
       - name: Lint
-        run: go tool golangci-lint run ./...
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test with race detection
-        run: go test -race ./...
+      - name: Test
+        run: cargo test --all-targets
 
-      - name: Build static Linux binaries
-        run: |
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-              go build -trimpath -ldflags="-s -w" \
-              -o "dist/wgproxy-linux-$arch" .
-          done
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -52,11 +45,11 @@ jobs:
         run: |
           docker buildx build \
             --file Dockerfile \
-            --target prebuilt \
+            --target final \
             --platform linux/amd64 \
             --load \
             --tag wgproxy:ci \
-            dist
+            .
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
@@ -91,10 +84,12 @@ jobs:
         if: github.event_name == 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         uses: docker/build-push-action@v6
         with:
-          context: ./dist
+          context: .
           file: ./Dockerfile
-          target: prebuilt
+          target: final
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

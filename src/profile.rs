@@ -51,7 +51,10 @@ pub struct ProfileStatus {
     pub last_check: Option<String>,
     pub active: i64,
     pub selections: u64,
-    #[serde(rename = "last_successful_check", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "last_successful_check",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_successful: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_error: String,
@@ -317,7 +320,10 @@ impl Profile {
         let ip = if let Ok(ip) = self.config.endpoint_host.parse::<IpAddr>() {
             ip
         } else {
-            let lookup_addr = (self.config.endpoint_host.as_str(), self.config.endpoint_port);
+            let lookup_addr = (
+                self.config.endpoint_host.as_str(),
+                self.config.endpoint_port,
+            );
             let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host(lookup_addr))
                 .await
                 .map_err(|_| "resolve WireGuard endpoint: i/o timeout".to_string())?
@@ -371,10 +377,11 @@ impl Profile {
                 .map_err(|e| format!("health request: invalid TLS server name: {e}"))?;
             let connector = TlsConnector::from(Arc::clone(&self.tls_config));
             let tls_timeout = rem().min(TLS_HANDSHAKE_TIMEOUT);
-            let tls_stream = tokio::time::timeout(tls_timeout, connector.connect(server_name, stream))
-                .await
-                .map_err(|_| "health request: TLS handshake timeout".to_string())?
-                .map_err(|e| format!("health request: TLS handshake: {e}"))?;
+            let tls_stream =
+                tokio::time::timeout(tls_timeout, connector.connect(server_name, stream))
+                    .await
+                    .map_err(|_| "health request: TLS handshake timeout".to_string())?
+                    .map_err(|e| format!("health request: TLS handshake: {e}"))?;
             send_health_http1(tls_stream, req, rem()).await?
         } else {
             send_health_http1(stream, req, rem()).await?
@@ -414,10 +421,7 @@ impl Profile {
                 .await
                 {
                     Ok(resp) => {
-                        return Ok((
-                            resp,
-                            PooledConnReturn::new(Arc::clone(self), key, sender),
-                        ));
+                        return Ok((resp, PooledConnReturn::new(Arc::clone(self), key, sender)));
                     }
                     Err(SendAttemptError::Retryable(returned_req)) => {
                         // Pooled keep-alive socket died before writing the request; retry on fresh dial.
@@ -428,10 +432,7 @@ impl Profile {
             }
         }
 
-        let stream = self
-            .dial(dest)
-            .await
-            .map_err(UpstreamError::from_io)?;
+        let stream = self.dial(dest).await.map_err(UpstreamError::from_io)?;
 
         let (mut sender, conn) = http1::Builder::new()
             .handshake::<_, ProxyBoxBody>(TokioIo::new(stream))
@@ -462,10 +463,7 @@ impl Profile {
             Err(SendAttemptError::Fatal(err)) => return Err(err),
         };
 
-        Ok((
-            resp,
-            PooledConnReturn::new(Arc::clone(self), key, sender),
-        ))
+        Ok((resp, PooledConnReturn::new(Arc::clone(self), key, sender)))
     }
 
     pub fn close(&self) {
@@ -504,7 +502,11 @@ impl Drop for PooledConnReturn {
             && let Some(sender) = self.sender.take()
             && !sender.is_closed()
         {
-            self.profile.pool.lock().unwrap().put(self.key.clone(), sender);
+            self.profile
+                .pool
+                .lock()
+                .unwrap()
+                .put(self.key.clone(), sender);
         }
     }
 }
@@ -616,7 +618,10 @@ where
 
 fn unmap_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
     }
 }

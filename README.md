@@ -2,7 +2,7 @@
 
 An HTTP forward proxy that routes traffic through WireGuard. Each configuration file gets an isolated userspace tunnel, so profiles can share the same private IP and DNS addresses.
 
-Runs as a single Go executable or an unprivileged container. No TUN device, network namespaces, or `NET_ADMIN` capability is required.
+Runs as a single static Rust executable or an unprivileged container. No TUN device, network namespaces, or `NET_ADMIN` capability is required.
 
 ## Quick start
 
@@ -50,7 +50,7 @@ Destination TCP connections and DNS queries stay inside the selected tunnel. The
 
 Endpoint DNS failures are retried by health checks. After successful resolution, the endpoint address is retained until restart; authenticated WireGuard endpoint roaming still works. Numeric endpoints need no bootstrap DNS.
 
-A destination connection failure returns 502, or 504 for a timeout. It requests an early health check but does not directly mark the profile unhealthy or retry through another profile. Canceled client requests do not trigger checks. Standard HTTP connection-pool recovery may retry eligible requests within the same profile.
+A destination connection failure returns 502, or 504 for a timeout. It requests an early health check but does not directly mark the profile unhealthy or retry through another profile. Canceled client requests do not trigger checks. Pooled HTTP keep-alive connections retry once on a fresh dial when an idle upstream socket closes before accepting the request.
 
 No healthy profiles, the active-operation limit, or shutdown draining produces 503. Capacity rejections are logged at warning level on the first rejection and at doubling cumulative counts. Invalid targets produce 400; ordinary HTTP Upgrade requests produce 501.
 
@@ -123,17 +123,15 @@ The administrative listener defaults to `127.0.0.1:9090` and must bind to a nume
 
 Durations use Go syntax, such as `10s` or `1m`, and must be positive. `MAX_ACTIVE` must also be positive.
 
-Incoming request headers have a 10-second timeout and a configured 64 KiB limit. Idle incoming HTTP connections expire after 90 seconds. Upstream and health-check transports ignore application proxy environment variables.
+Incoming request headers have a 10-second timeout and a 64 KiB buffer limit. Upstream and health-check connections ignore application proxy environment variables.
 
 ## Memory usage
 
-Each profile owns a WireGuard device and a userspace TCP/IP stack. On Linux, WireGuard UDP uses single-packet I/O instead of packet batching and UDP offload. This avoids multiplying large message-buffer allocations by the batch size in every profile, including idle receive loops. The tradeoff is more system calls and potentially lower peak throughput.
+Each profile runs an isolated `gotatun` WireGuard Noise state machine (`Tunn`) paired with a `smoltcp` userspace TCP/IP stack on a single-threaded Tokio reactor (`current_thread`), sharing a small `PacketBufPool<2048>` and a single native CA certificate store across all profiles.
 
-The Linux UDP bind uses OS routing to select source addresses; it does not retain sticky source-address information from incoming packets. Multihomed deployments must have suitable routing for their WireGuard endpoints.
+Per-connection TCP socket buffers are bounded to 32 KiB receive and 32 KiB transmit (64 KiB per active TCP stream) and freed as soon as each socket closes or enters `TIME_WAIT`. Container images are statically linked against `musl` for minimal baseline RSS and prompt page reclamation.
 
-Active TCP streams, queued data, and the Go runtime still consume memory. `MAX_ACTIVE` limits operations, not bytes, and RSS alone does not establish a memory leak. Compare memory under equivalent traffic and profile counts, including after traffic subsides.
-
-For a workload-specific soft Go memory target, set the standard `GOMEMLIMIT` environment variable. It is not a hard RSS or container limit and cannot reclaim live buffers. Leave headroom below any container memory limit and check throughput and GC overhead under load.
+The UDP bind uses OS routing to select source addresses; it does not retain sticky source-address information from incoming packets. Multihomed deployments must have suitable routing for their WireGuard endpoints.
 
 ## Published images
 
@@ -145,24 +143,20 @@ GHCR package visibility is managed separately in GitHub Packages. Anonymous pull
 
 ## Development
 
-Go tools are recorded in `go.mod`; no global golangci-lint installation is needed.
+Requires Rust 1.95+ with `rustfmt` and `clippy`.
 
 ```sh
 ./scripts/format
 ./scripts/check
-go test -race ./...
 ```
 
-The race detector requires a supported platform and a working C compiler. Normal tests and static production builds do not require CGO.
-
-Build a static Linux binary:
+Build a release binary:
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags="-s -w" -o bin/wgproxy .
+cargo build --release --locked --bin wgproxy
 ```
 
-Integration tests cover tunnel and DNS isolation, balancing, CONNECT behavior, streaming, health selection, operation limits, and shutdown. The Docker smoke test checks startup in the restricted image, not connectivity to a real VPN provider.
+Integration tests cover real encrypted WireGuard tunnels, tunnel and DNS isolation, dual-stack DNS fallback and shared deadlines, jumbo MTU, round-robin balancing, CONNECT behavior and half-close idle timeouts, 4 MiB streaming with trailers, health selection, operation limits, recovery locking, and shutdown. The Docker smoke test checks startup in the restricted distroless image, not connectivity to a real VPN provider.
 
 ## Verify your deployment
 

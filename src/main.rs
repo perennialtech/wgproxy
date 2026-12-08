@@ -12,7 +12,9 @@ use tokio::sync::watch;
 
 use wgproxy::config::{Options, load_configs, validate_admin_address};
 use wgproxy::log;
-use wgproxy::profile::{Profile, ProfileStatus, build_tls_client_config, default_check_fn, run_health};
+use wgproxy::profile::{
+    Profile, ProfileStatus, build_tls_client_config, default_check_fn, run_health,
+};
 use wgproxy::proxy::{Gateway, eligible_for_restart, serve_admin_listener, serve_proxy_listener};
 
 #[tokio::main(flavor = "current_thread")]
@@ -224,9 +226,8 @@ async fn serve() -> Result<(), String> {
 async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = sigterm.recv() => {}
@@ -246,9 +247,7 @@ async fn healthcheck_command() -> Result<(), String> {
         let mut stream = TcpStream::connect(&address)
             .await
             .map_err(|e| format!("connect {address}: {e}"))?;
-        let req = format!(
-            "GET /readyz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        );
+        let req = format!("GET /readyz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
         stream
             .write_all(req.as_bytes())
             .await

@@ -195,9 +195,7 @@ fn new_test_exit_peer(id: &str) -> TestExit {
                                     Response::builder()
                                         .status(StatusCode::NO_CONTENT)
                                         .body(
-                                            Full::new(Bytes::new())
-                                                .map_err(|e| match e {})
-                                                .boxed(),
+                                            Full::new(Bytes::new()).map_err(|e| match e {}).boxed(),
                                         )
                                         .unwrap(),
                                 );
@@ -219,9 +217,7 @@ fn new_test_exit_peer(id: &str) -> TestExit {
                                 return Ok(Response::builder()
                                     .status(StatusCode::OK)
                                     .body(
-                                        Full::new(Bytes::from(raw))
-                                            .map_err(|e| match e {})
-                                            .boxed(),
+                                        Full::new(Bytes::from(raw)).map_err(|e| match e {}).boxed(),
                                     )
                                     .unwrap());
                             }
@@ -314,9 +310,12 @@ async fn new_test_exit(id: &str) -> TestExit {
         },
     );
     let p = new_test_profile(exit.client_config.clone(), &Options::default());
-    p.check("http://only-in-tunnel.invalid:8081/health", Duration::from_secs(10))
-        .await
-        .expect("initial tunneled health check");
+    p.check(
+        "http://only-in-tunnel.invalid:8081/health",
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("initial tunneled health check");
     p.set_health(Ok(()));
     exit.profile = Some(p);
     exit
@@ -357,9 +356,7 @@ async fn http_get_via_proxy(
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }
-    let req = builder
-        .body(Full::new(Bytes::new()))
-        .unwrap();
+    let req = builder.body(Full::new(Bytes::new())).unwrap();
     let resp = sender.send_request(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -422,7 +419,9 @@ async fn read_http_headers<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -
     status_line
 }
 
-async fn read_http1_response<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> (String, String) {
+async fn read_http1_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> (String, String) {
     let mut status_line = String::new();
     reader.read_line(&mut status_line).await.unwrap();
     let mut content_length: Option<usize> = None;
@@ -558,7 +557,9 @@ async fn no_direct_dial_and_no_ipv6_fallback() {
     );
     accept_task.abort();
 
-    let v6_res = p.dial_with_timeout("[::1]:8081", Duration::from_secs(1)).await;
+    let v6_res = p
+        .dial_with_timeout("[::1]:8081", Duration::from_secs(1))
+        .await;
     assert!(
         v6_res.is_err(),
         "IPv4-only profile must reject IPv6 destination"
@@ -602,7 +603,11 @@ async fn limits_streaming_trailers_and_draining() {
         .as_ref()
         .and_then(|t| t.get("x-complete"))
         .and_then(|v| v.to_str().ok());
-    assert_eq!(trailer_val, Some("yes"), "response trailer was not forwarded");
+    assert_eq!(
+        trailer_val,
+        Some("yes"),
+        "response trailer was not forwarded"
+    );
 
     // Draining returns 503 on proxy and /readyz.
     gateway.begin_drain();
@@ -759,7 +764,10 @@ async fn profile_dual_stack_dns() {
             assert_eq!(stream.peer_addr().ip(), want_ip, "{name}: target {host}");
             drop(stream);
 
-            assert!(a_queries.load(Ordering::Relaxed) > before_a, "{name}: no A query");
+            assert!(
+                a_queries.load(Ordering::Relaxed) > before_a,
+                "{name}: no A query"
+            );
             if ipv6 {
                 assert!(
                     aaaa_queries.load(Ordering::Relaxed) > before_aaaa,
@@ -815,7 +823,10 @@ async fn profile_dns_falls_back_after_silent_resolver() {
         .dial_with_timeout("only-v4-in-tunnel.invalid:8081", Duration::from_secs(15))
         .await
         .expect("dial through second resolver");
-    assert_eq!(stream.peer_addr().ip(), IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)));
+    assert_eq!(
+        stream.peer_addr().ip(),
+        IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))
+    );
     assert!(silent.load(Ordering::Relaxed) > 0);
     assert!(responsive.load(Ordering::Relaxed) > 0);
     p.close();
@@ -929,7 +940,11 @@ async fn capacity_readiness_and_status() {
 
     let (st_ready, _, body_ready, _) = http_get_via_proxy(admin_addr, "/readyz", &[]).await;
     assert_eq!(st_ready, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(String::from_utf8(body_ready).unwrap().contains("capacity exhausted"));
+    assert!(
+        String::from_utf8(body_ready)
+            .unwrap()
+            .contains("capacity exhausted")
+    );
 
     let (st_rej, _, _, _) = http_get_via_proxy(proxy_addr, "http://example.invalid/", &[]).await;
     assert_eq!(st_rej, StatusCode::SERVICE_UNAVAILABLE);
@@ -1193,7 +1208,10 @@ async fn health_locks_across_recovery() {
     );
 
     drop(p2_lock);
-    assert!(decision.join().unwrap(), "stable failed profiles authorize recovery");
+    assert!(
+        decision.join().unwrap(),
+        "stable failed profiles authorize recovery"
+    );
     recover_thread.join().unwrap();
     assert!(recovered.load(Ordering::SeqCst));
 
