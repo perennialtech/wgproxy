@@ -11,7 +11,6 @@ use bytes::Bytes;
 use gotatun::noise::index_table::IndexTable;
 use gotatun::packet::PacketBufPool;
 use http::{Request, Response, StatusCode};
-use http_body::Body;
 use http_body_util::{Empty, combinators::BoxBody};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
@@ -392,45 +391,41 @@ impl Profile {
     }
 
     /// Sends an HTTP/1.1 request through this profile's isolated tunnel with connection pooling.
+    /// `req_body_done` signals when the request body finishes streaming so
+    /// `response_header_timeout` measures wait time for response headers, not upload duration.
     pub async fn send_http(
         self: &Arc<Self>,
         dest: &str,
-        req: Request<ProxyBoxBody>,
+        mut req: Request<ProxyBoxBody>,
+        req_body_done: Arc<watch::Receiver<bool>>,
     ) -> Result<(Response<hyper::body::Incoming>, PooledConnReturn), UpstreamError> {
         let key = dest.to_string();
-        let can_retry_idle = req.body().size_hint().exact() == Some(0);
 
         let cached = self.pool.lock().unwrap().take(&key);
         if let Some(mut sender) = cached {
             let ready = tokio::time::timeout(self.response_header_timeout, sender.ready()).await;
             if let Ok(Ok(())) = ready {
-                match tokio::time::timeout(
+                match send_with_header_timeout(
+                    &mut sender,
+                    req,
                     self.response_header_timeout,
-                    sender.send_request(req),
+                    &req_body_done,
                 )
                 .await
                 {
-                    Ok(Ok(resp)) => {
+                    Ok(resp) => {
                         return Ok((
                             resp,
-                            PooledConnReturn {
-                                profile: Arc::clone(self),
-                                key,
-                                sender: Some(sender),
-                            },
+                            PooledConnReturn::new(Arc::clone(self), key, sender),
                         ));
                     }
-                    Ok(Err(err)) if can_retry_idle => {
-                        // Pooled keep-alive connection went stale; we cannot reuse `req`
-                        // because hyper consumed it, so only retry if hyper returns it —
-                        // hyper 1's send_request consumes req, so surface error cleanly.
-                        return Err(UpstreamError::from_hyper(err));
+                    Err(SendAttemptError::Retryable(returned_req)) => {
+                        // Pooled keep-alive socket died before writing the request; retry on fresh dial.
+                        req = returned_req;
                     }
-                    Ok(Err(err)) => return Err(UpstreamError::from_hyper(err)),
-                    Err(_) => return Err(UpstreamError::Timeout),
+                    Err(SendAttemptError::Fatal(err)) => return Err(err),
                 }
             }
-            // Stale idle connection failed readiness before consuming `req` — fall through to dial fresh!
         }
 
         let stream = self
@@ -452,18 +447,24 @@ impl Profile {
             .map_err(|_| UpstreamError::Timeout)?
             .map_err(UpstreamError::from_hyper)?;
 
-        let resp = tokio::time::timeout(self.response_header_timeout, sender.send_request(req))
-            .await
-            .map_err(|_| UpstreamError::Timeout)?
-            .map_err(UpstreamError::from_hyper)?;
+        let resp = match send_with_header_timeout(
+            &mut sender,
+            req,
+            self.response_header_timeout,
+            &req_body_done,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(SendAttemptError::Retryable(_)) => {
+                return Err(UpstreamError::Other("upstream connection closed".into()));
+            }
+            Err(SendAttemptError::Fatal(err)) => return Err(err),
+        };
 
         Ok((
             resp,
-            PooledConnReturn {
-                profile: Arc::clone(self),
-                key,
-                sender: Some(sender),
-            },
+            PooledConnReturn::new(Arc::clone(self), key, sender),
         ))
     }
 
@@ -474,20 +475,77 @@ impl Profile {
 }
 
 /// Returns an upstream HTTP/1.1 connection back to the profile's idle pool once the
-/// response body finishes streaming.
+/// response body finishes streaming cleanly and keep-alive is permitted.
 pub struct PooledConnReturn {
     profile: Arc<Profile>,
     key: String,
     sender: Option<SendRequest<ProxyBoxBody>>,
+    reusable: bool,
+}
+
+impl PooledConnReturn {
+    fn new(profile: Arc<Profile>, key: String, sender: SendRequest<ProxyBoxBody>) -> Self {
+        Self {
+            profile,
+            key,
+            sender: Some(sender),
+            reusable: false,
+        }
+    }
+
+    pub fn mark_reusable(&mut self) {
+        self.reusable = true;
+    }
 }
 
 impl Drop for PooledConnReturn {
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.take()
+        if self.reusable
+            && let Some(sender) = self.sender.take()
             && !sender.is_closed()
         {
             self.profile.pool.lock().unwrap().put(self.key.clone(), sender);
         }
+    }
+}
+
+enum SendAttemptError {
+    Retryable(Request<ProxyBoxBody>),
+    Fatal(UpstreamError),
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+async fn send_with_header_timeout(
+    sender: &mut SendRequest<ProxyBoxBody>,
+    req: Request<ProxyBoxBody>,
+    header_timeout: Duration,
+    req_body_done: &watch::Receiver<bool>,
+) -> Result<Response<hyper::body::Incoming>, SendAttemptError> {
+    let send_fut = sender.try_send_request(req);
+    tokio::pin!(send_fut);
+
+    let mut body_done_rx = req_body_done.clone();
+    let header_wait = async move {
+        wait_true(&mut body_done_rx).await;
+        tokio::time::sleep(header_timeout).await;
+    };
+    tokio::pin!(header_wait);
+
+    tokio::select! {
+        res = &mut send_fut => match res {
+            Ok(resp) => Ok(resp),
+            Err(mut try_err) => {
+                if let Some(req_back) = try_err.take_message() {
+                    Err(SendAttemptError::Retryable(req_back))
+                } else {
+                    Err(SendAttemptError::Fatal(UpstreamError::from_hyper(try_err.into_error())))
+                }
+            }
+        },
+        _ = &mut header_wait => Err(SendAttemptError::Fatal(UpstreamError::Timeout)),
     }
 }
 
@@ -600,11 +658,7 @@ pub async fn run_health(
 
             tokio::select! {
                 biased;
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        return;
-                    }
-                }
+                _ = wait_true(&mut cancel_rx) => return,
                 _ = profile.health_notify.notified() => {
                     if profile.take_pending_health_request() && profile.is_healthy() {
                         let target = match last_start {
@@ -630,12 +684,7 @@ pub async fn run_health(
         let check_fut = check_fn(&profile, opts.health_timeout);
         let result = tokio::select! {
             biased;
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return;
-                }
-                continue;
-            }
+            _ = wait_true(&mut cancel_rx) => return,
             res = check_fut => res,
         };
 

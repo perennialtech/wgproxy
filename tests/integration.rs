@@ -1118,24 +1118,20 @@ async fn slow_active_write_survives_half_close_deadline() {
         writes: Arc::clone(&writes),
     };
 
-    let armed = Arc::new(AtomicBool::new(false));
-    let arm_notify = Arc::new(Notify::new());
-    let stop_notify = Arc::new(Notify::new());
+    let (arm_tx, mut arm_rx) = watch::channel(false);
+    let (_stop_tx, mut stop_rx) = watch::channel(false);
     let activity = Arc::new(|| {});
 
     let payload = vec![b'x'; 16 << 10];
-    let armed_c = Arc::clone(&armed);
-    let arm_notify_c = Arc::clone(&arm_notify);
 
     let write_task = tokio::spawn(async move {
         write_bounded_with_idle(
             &mut writer,
             &payload,
             Duration::from_millis(160),
-            &armed_c,
-            &arm_notify_c,
-            &stop_notify,
-            &None,
+            &mut arm_rx,
+            &mut stop_rx,
+            &mut None,
             &activity,
         )
         .await
@@ -1145,8 +1141,7 @@ async fn slow_active_write_survives_half_close_deadline() {
     // Read first 128 bytes, then arm mid-write (simulating opposite-direction half-close).
     let mut chunk = [0u8; 128];
     right.read_exact(&mut chunk).await.unwrap();
-    armed.store(true, Ordering::Release);
-    arm_notify.notify_waiters();
+    let _ = arm_tx.send(true);
 
     for _ in 1..(16 << 10) / 128 {
         right.read_exact(&mut chunk).await.unwrap();
@@ -1204,4 +1199,159 @@ async fn health_locks_across_recovery() {
 
     p1.close();
     p2.close();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn force_close_terminates_stalled_http_request() {
+    let exit = new_test_exit("a").await;
+    let p = Arc::clone(exit.profile.as_ref().unwrap());
+    let gateway = Gateway::new(vec![p], 1);
+    let (proxy_addr, _, stop_tx) = start_proxy_and_admin(Arc::clone(&gateway)).await;
+
+    let req_task = tokio::spawn(async move {
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(
+            b"GET http://only-in-tunnel.invalid:8081/hold HTTP/1.1\r\n\
+              Host: only-in-tunnel.invalid:8081\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), exit.hold_start.notified())
+        .await
+        .expect("held request reached tunneled server");
+
+    gateway.begin_drain();
+    gateway.force_close();
+
+    tokio::time::timeout(Duration::from_secs(3), gateway.wait_active_zero())
+        .await
+        .expect("force_close must release held HTTP operation slot");
+    let _ = tokio::time::timeout(Duration::from_secs(3), req_task).await;
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn jumbo_mtu_tunnel_transfers_large_payload() {
+    let (server_priv, server_pub) = gen_keypair();
+    let (client_priv, client_pub) = gen_keypair();
+    let index_table = IndexTable::from_os_rng();
+    let pool = PacketBufPool::<2048>::new(8);
+
+    let server_cfg = ProfileConfig {
+        id: "jumbo-srv".into(),
+        private_key: server_priv,
+        public_key: client_pub,
+        preshared_key: None,
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))],
+        dns: vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))],
+        allowed_ips: vec![IpPrefix {
+            addr: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)),
+            prefix_len: 32,
+        }],
+        endpoint_host: "unresolved.invalid".into(),
+        endpoint_port: 1,
+        keepalive: 0,
+        mtu: 3000,
+        ipv6: false,
+    };
+    let server = Tunnel::start(&server_cfg, index_table.clone(), pool.clone()).unwrap();
+    let port = server.local_udp_port();
+
+    let client_cfg = ProfileConfig {
+        id: "jumbo-cli".into(),
+        private_key: client_priv,
+        public_key: server_pub,
+        preshared_key: None,
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))],
+        dns: vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))],
+        allowed_ips: vec![IpPrefix {
+            addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix_len: 0,
+        }],
+        endpoint_host: "127.0.0.1".into(),
+        endpoint_port: port,
+        keepalive: 0,
+        mtu: 3000,
+        ipv6: false,
+    };
+    let client = Tunnel::start(&client_cfg, index_table, pool).unwrap();
+
+    let listener = server
+        .listen_tcp(SocketAddr::from((Ipv4Addr::new(10, 2, 0, 1), 8081)))
+        .unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut conn = listener.accept().await.unwrap();
+        let mut data = Vec::new();
+        conn.read_to_end(&mut data).await.unwrap();
+        conn.write_all(&data).await.unwrap();
+        conn.shutdown().await.unwrap();
+    });
+
+    let payload = vec![0x5Au8; 12 * 1024];
+    let mut stream = client
+        .dial_tcp("10.2.0.1:8081", Duration::from_secs(5))
+        .await
+        .unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, payload);
+
+    srv_task.await.unwrap();
+    client.close();
+    server.close();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn health_check_rejects_non_204_and_updates_recovery_eligibility() {
+    let exit = new_test_exit("hc").await;
+    let p = exit.profile.as_ref().unwrap();
+
+    // `/` returns 200, not 204 -> must fail health check.
+    let err = p
+        .check("http://10.2.0.1:8081/", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(err.contains("expected 204"), "unexpected error: {err}");
+
+    // Staggered unchecked profile or single-failure profile must block restart.
+    let mut states = vec![
+        ProfileStatus {
+            id: "a".into(),
+            checked: true,
+            healthy: false,
+            consecutive_failures: 2,
+            last_check: None,
+            active: 0,
+            selections: 0,
+            last_successful: None,
+            last_error: String::new(),
+        },
+        ProfileStatus {
+            id: "b".into(),
+            checked: false,
+            healthy: false,
+            consecutive_failures: 0,
+            last_check: None,
+            active: 0,
+            selections: 0,
+            last_successful: None,
+            last_error: String::new(),
+        },
+    ];
+    assert!(!eligible_for_restart(&states, 0));
+    states[1].checked = true;
+    states[1].consecutive_failures = 1;
+    assert!(!eligible_for_restart(&states, 0));
+    states[1].consecutive_failures = 2;
+    assert!(eligible_for_restart(&states, 0));
+    assert!(!eligible_for_restart(&states, 1));
+    states[0].healthy = true;
+    assert!(!eligible_for_restart(&states, 0));
 }

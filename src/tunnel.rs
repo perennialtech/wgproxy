@@ -619,10 +619,9 @@ impl Tunnel {
                     .await
                 {
                     Ok(DnsOutcome::Records(ips)) => {
-                        if !ips.is_empty() {
-                            return Ok(ips);
-                        }
-                        last_err = io::Error::new(ErrorKind::NotFound, "no such host");
+                        // NOERROR with 0 matching records (NODATA) is a terminal answer;
+                        // do not retry other servers or rounds.
+                        return Ok(ips);
                     }
                     Ok(DnsOutcome::NxDomain) => {
                         return Err(io::Error::new(ErrorKind::NotFound, "no such host"));
@@ -658,11 +657,14 @@ impl Tunnel {
 
         let mut resp_buf = [0u8; 1280];
         loop {
-            let n = match tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf)).await {
-                Ok(Ok((n, _src))) => n,
+            let (n, src) = match tokio::time::timeout_at(deadline, udp.recv_from(&mut resp_buf)).await {
+                Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "i/o timeout")),
             };
+            if src != target {
+                continue;
+            }
             match parse_dns_response(&resp_buf[..n], id, name, qtype) {
                 Ok(DnsParseResult::Truncated) => break,
                 Ok(DnsParseResult::Outcome(outcome)) => return Ok(outcome),
@@ -1107,7 +1109,8 @@ async fn reactor_loop(
     mut mtu_watcher: MtuWatcher,
     packet_pool: PacketBufPool<2048>,
 ) {
-    let mut recv_buf = vec![0u8; 2048];
+    let recv_cap = (usize::from(mtu_watcher.get()) + 64).clamp(2048, 65535);
+    let mut recv_buf = vec![0u8; recv_cap];
     let mut endpoint = tunnel.inner.lock().unwrap().endpoint;
     let mut wg_timer = tokio::time::interval(Duration::from_millis(250));
     wg_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1175,8 +1178,6 @@ async fn reactor_loop(
         };
 
         tokio::select! {
-            biased;
-
             _ = tunnel.notify.notified() => {}
 
             recv = udp.recv_from(&mut recv_buf) => {
@@ -1192,8 +1193,7 @@ async fn reactor_loop(
                         let is_handshake_resp = matches!(wg_kind, WgKind::HandshakeResp(_));
                         match tunn.handle_incoming_packet(wg_kind) {
                             TunnResult::Done => {
-                                endpoint = Some(src);
-                                tunnel.inner.lock().unwrap().endpoint = endpoint;
+                                // CookieReply is not peer-authenticated; never roam endpoint on Done.
                             }
                             TunnResult::WriteToNetwork(resp) => {
                                 endpoint = Some(src);
@@ -1380,6 +1380,9 @@ fn read_dns_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
         }
         if !name.is_empty() {
             name.push('.');
+        }
+        if name.len() + l > 255 {
+            return None;
         }
         let label = std::str::from_utf8(&msg[pos..pos + l]).ok()?;
         name.push_str(label);

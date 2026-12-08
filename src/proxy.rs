@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,7 @@ const RELAY_READ_BUF: usize = 4 * 1024;
 
 struct TunnelRecord {
     started: Instant,
-    abort: Arc<Notify>,
+    abort_tx: watch::Sender<bool>,
 }
 
 struct GatewayState {
@@ -228,19 +228,19 @@ impl Gateway {
     }
 
     pub fn force_close(&self) {
-        let aborts: Vec<Arc<Notify>> = {
+        let aborts: Vec<watch::Sender<bool>> = {
             let mut st = self.state.lock().unwrap();
             st.draining = true;
             st.closed = true;
-            st.tunnels.values().map(|t| Arc::clone(&t.abort)).collect()
+            st.tunnels.values().map(|t| t.abort_tx.clone()).collect()
         };
         let _ = self.force_close_tx.send(true);
-        for abort in aborts {
-            abort.notify_waiters();
+        for abort_tx in aborts {
+            let _ = abort_tx.send(true);
         }
     }
 
-    fn add_tunnel(&self, abort: Arc<Notify>) -> Option<u64> {
+    fn add_tunnel(&self, abort_tx: watch::Sender<bool>) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
         if st.closed {
             return None;
@@ -251,7 +251,7 @@ impl Gateway {
             id,
             TunnelRecord {
                 started: Instant::now(),
-                abort,
+                abort_tx,
             },
         );
         Some(id)
@@ -363,13 +363,24 @@ impl Drop for OperationGuard {
     }
 }
 
-/// Body wrapper that records gateway activity on every streamed frame and holds
-/// optional guards (admission slot + pooled connection return) until stream completion.
+/// Body wrapper that records gateway activity on every streamed frame, signals
+/// optional request-body completion, and holds optional guards (admission slot +
+/// pooled connection return) until stream completion.
 struct TrackedBody<B> {
     inner: B,
     gateway: Arc<Gateway>,
+    on_end: Option<watch::Sender<bool>>,
     _guard: Option<OperationGuard>,
-    _pool_return: Option<crate::profile::PooledConnReturn>,
+    pool_return: Option<crate::profile::PooledConnReturn>,
+    allow_reuse: bool,
+}
+
+impl<B> Drop for TrackedBody<B> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.on_end.take() {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 impl<B> Body for TrackedBody<B>
@@ -384,10 +395,38 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let poll = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(ref frame))) = poll
-            && frame.data_ref().is_some_and(|d| !d.is_empty())
-        {
-            self.gateway.note_activity();
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if frame.data_ref().is_some_and(|d| !d.is_empty()) {
+                    self.gateway.note_activity();
+                }
+                if self.inner.is_end_stream() {
+                    if let Some(tx) = self.on_end.take() {
+                        let _ = tx.send(true);
+                    }
+                    if self.allow_reuse
+                        && let Some(pr) = self.pool_return.as_mut()
+                    {
+                        pr.mark_reusable();
+                    }
+                }
+            }
+            Poll::Ready(None) => {
+                if let Some(tx) = self.on_end.take() {
+                    let _ = tx.send(true);
+                }
+                if self.allow_reuse
+                    && let Some(pr) = self.pool_return.as_mut()
+                {
+                    pr.mark_reusable();
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(tx) = self.on_end.take() {
+                    let _ = tx.send(true);
+                }
+            }
+            Poll::Pending => {}
         }
         poll
     }
@@ -504,7 +543,7 @@ async fn handle_connect(
     let mut force_rx = gateway.force_close_rx();
     let dial_res = tokio::select! {
         biased;
-        _ = force_rx.changed() => {
+        _ = wait_true(&mut force_rx) => {
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "proxy shutting down");
         }
         res = profile.dial(&destination) => res,
@@ -532,8 +571,8 @@ async fn handle_connect(
         }
     };
 
-    let abort_notify = Arc::new(Notify::new());
-    let Some(tunnel_id) = gateway.add_tunnel(Arc::clone(&abort_notify)) else {
+    let (abort_tx, mut abort_rx) = watch::channel(false);
+    let Some(tunnel_id) = gateway.add_tunnel(abort_tx) else {
         return text_response(StatusCode::SERVICE_UNAVAILABLE, "proxy shutting down");
     };
 
@@ -559,7 +598,7 @@ async fn handle_connect(
 
         let upgraded = tokio::select! {
             biased;
-            _ = abort_notify.notified() => return,
+            _ = wait_true(&mut abort_rx) => return,
             res = upgrade => match res {
                 Ok(u) => u,
                 Err(_) => return,
@@ -581,7 +620,7 @@ async fn handle_connect(
             upstream,
             initial_client_bytes,
             HALF_CLOSED_IDLE_TIMEOUT,
-            Some(abort_notify),
+            Some(abort_rx),
             move || gw_activity.note_activity(),
             move |direction| {
                 let total = gw_timeout
@@ -642,11 +681,15 @@ async fn handle_http_forward(
         out_builder = out_builder.header(http::header::HOST, host_val);
     }
 
+    let req_already_empty = body.is_end_stream();
+    let (req_done_tx, req_done_rx) = watch::channel(req_already_empty);
     let tracked_req_body: ProxyBoxBody = TrackedBody {
         inner: body,
         gateway: Arc::clone(&gateway),
+        on_end: (!req_already_empty).then_some(req_done_tx),
         _guard: None,
-        _pool_return: None,
+        pool_return: None,
+        allow_reuse: false,
     }
     .boxed();
 
@@ -658,13 +701,13 @@ async fn handle_http_forward(
     let mut force_rx = gateway.force_close_rx();
     let send_res = tokio::select! {
         biased;
-        _ = force_rx.changed() => {
+        _ = wait_true(&mut force_rx) => {
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "proxy shutting down");
         }
-        res = profile.send_http(&destination, out_req) => res,
+        res = profile.send_http(&destination, out_req, Arc::new(req_done_rx)) => res,
     };
 
-    let (resp, pool_return) = match send_res {
+    let (resp, mut pool_return) = match send_res {
         Ok(pair) => pair,
         Err(err) => {
             let is_timeout = err.is_timeout();
@@ -687,6 +730,13 @@ async fn handle_http_forward(
     };
 
     let (resp_parts, resp_body) = resp.into_parts();
+    let upstream_closing = header_has_token(&resp_parts.headers, http::header::CONNECTION, "close")
+        || resp_parts.version == Version::HTTP_10;
+    let allow_reuse = !upstream_closing;
+    if allow_reuse && resp_body.is_end_stream() {
+        pool_return.mark_reusable();
+    }
+
     let resp_stripped = hop_by_hop_headers(&resp_parts.headers);
     let mut client_resp = Response::builder().status(resp_parts.status);
     for (name, value) in &resp_parts.headers {
@@ -700,8 +750,10 @@ async fn handle_http_forward(
     let streamed_body: ProxyBoxBody = TrackedBody {
         inner: resp_body,
         gateway,
+        on_end: None,
         _guard: Some(guard),
-        _pool_return: Some(pool_return),
+        pool_return: Some(pool_return),
+        allow_reuse,
     }
     .boxed();
 
@@ -757,7 +809,7 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
     upstream: U,
     initial_client_bytes: Bytes,
     idle_timeout: Duration,
-    abort: Option<Arc<Notify>>,
+    abort: Option<watch::Receiver<bool>>,
     on_activity: FA,
     on_timeout: FT,
 ) where
@@ -769,11 +821,9 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
     let (client_r, client_w) = tokio::io::split(client);
     let (upstream_r, upstream_w) = tokio::io::split(upstream);
 
-    let c2u_armed = Arc::new(AtomicBool::new(false));
-    let u2c_armed = Arc::new(AtomicBool::new(false));
-    let c2u_arm_notify = Arc::new(Notify::new());
-    let u2c_arm_notify = Arc::new(Notify::new());
-    let stop_notify = Arc::new(Notify::new());
+    let (c2u_arm_tx, c2u_arm_rx) = watch::channel(false);
+    let (u2c_arm_tx, u2c_arm_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
     let on_activity = Arc::new(on_activity);
     let on_timeout = Arc::new(on_timeout);
 
@@ -783,11 +833,10 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
         initial_client_bytes,
         upstream_w,
         idle_timeout,
-        Arc::clone(&c2u_armed),
-        Arc::clone(&c2u_arm_notify),
-        Arc::clone(&u2c_armed),
-        Arc::clone(&u2c_arm_notify),
-        Arc::clone(&stop_notify),
+        c2u_arm_rx,
+        u2c_arm_tx,
+        stop_tx.clone(),
+        stop_rx.clone(),
         abort.clone(),
         Arc::clone(&on_activity),
         Arc::clone(&on_timeout),
@@ -799,11 +848,10 @@ pub async fn relay_with_idle_timeout<C, U, FA, FT>(
         Bytes::new(),
         client_w,
         idle_timeout,
-        Arc::clone(&u2c_armed),
-        Arc::clone(&u2c_arm_notify),
-        Arc::clone(&c2u_armed),
-        Arc::clone(&c2u_arm_notify),
-        Arc::clone(&stop_notify),
+        u2c_arm_rx,
+        c2u_arm_tx,
+        stop_tx,
+        stop_rx,
         abort,
         on_activity,
         on_timeout,
@@ -819,12 +867,11 @@ async fn copy_direction<R, W, FA, FT>(
     initial: Bytes,
     mut writer: W,
     idle_timeout: Duration,
-    self_armed: Arc<AtomicBool>,
-    self_arm_notify: Arc<Notify>,
-    opp_armed: Arc<AtomicBool>,
-    opp_arm_notify: Arc<Notify>,
-    stop_notify: Arc<Notify>,
-    abort: Option<Arc<Notify>>,
+    mut self_arm_rx: watch::Receiver<bool>,
+    opp_arm_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+    mut abort: Option<watch::Receiver<bool>>,
     on_activity: Arc<FA>,
     on_timeout: Arc<FT>,
 ) where
@@ -838,10 +885,9 @@ async fn copy_direction<R, W, FA, FT>(
             &mut writer,
             &initial,
             idle_timeout,
-            &self_armed,
-            &self_arm_notify,
-            &stop_notify,
-            &abort,
+            &mut self_arm_rx,
+            &mut stop_rx,
+            &mut abort,
             &on_activity,
         )
         .await
@@ -849,11 +895,11 @@ async fn copy_direction<R, W, FA, FT>(
             Ok(()) => {}
             Err(RelayErr::Timeout) => {
                 on_timeout(direction);
-                stop_notify.notify_waiters();
+                let _ = stop_tx.send(true);
                 return;
             }
             Err(_) => {
-                stop_notify.notify_waiters();
+                let _ = stop_tx.send(true);
                 return;
             }
         }
@@ -865,10 +911,9 @@ async fn copy_direction<R, W, FA, FT>(
             &mut reader,
             &mut buf,
             idle_timeout,
-            &self_armed,
-            &self_arm_notify,
-            &stop_notify,
-            &abort,
+            &mut self_arm_rx,
+            &mut stop_rx,
+            &mut abort,
         )
         .await;
 
@@ -876,11 +921,10 @@ async fn copy_direction<R, W, FA, FT>(
             Ok(0) => {
                 // Clean EOF: propagate TCP FIN half-close and arm opposite direction.
                 if writer.shutdown().await.is_err() {
-                    stop_notify.notify_waiters();
+                    let _ = stop_tx.send(true);
                     return;
                 }
-                opp_armed.store(true, Ordering::Release);
-                opp_arm_notify.notify_waiters();
+                let _ = opp_arm_tx.send(true);
                 return;
             }
             Ok(n) => {
@@ -889,10 +933,9 @@ async fn copy_direction<R, W, FA, FT>(
                     &mut writer,
                     &buf[..n],
                     idle_timeout,
-                    &self_armed,
-                    &self_arm_notify,
-                    &stop_notify,
-                    &abort,
+                    &mut self_arm_rx,
+                    &mut stop_rx,
+                    &mut abort,
                     &on_activity,
                 )
                 .await
@@ -900,22 +943,22 @@ async fn copy_direction<R, W, FA, FT>(
                     Ok(()) => {}
                     Err(RelayErr::Timeout) => {
                         on_timeout(direction);
-                        stop_notify.notify_waiters();
+                        let _ = stop_tx.send(true);
                         return;
                     }
                     Err(_) => {
-                        stop_notify.notify_waiters();
+                        let _ = stop_tx.send(true);
                         return;
                     }
                 }
             }
             Err(RelayErr::Timeout) => {
                 on_timeout(direction);
-                stop_notify.notify_waiters();
+                let _ = stop_tx.send(true);
                 return;
             }
             Err(_) => {
-                stop_notify.notify_waiters();
+                let _ = stop_tx.send(true);
                 return;
             }
         }
@@ -932,14 +975,19 @@ async fn read_with_idle<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
     idle_timeout: Duration,
-    armed: &Arc<AtomicBool>,
-    arm_notify: &Arc<Notify>,
-    stop_notify: &Arc<Notify>,
-    abort: &Option<Arc<Notify>>,
+    arm_rx: &mut watch::Receiver<bool>,
+    stop_rx: &mut watch::Receiver<bool>,
+    abort: &mut Option<watch::Receiver<bool>>,
 ) -> Result<usize, RelayErr> {
+    if *stop_rx.borrow() || abort.as_ref().is_some_and(|a| *a.borrow()) {
+        return Err(RelayErr::Stopped);
+    }
+
     let abort_fut = async {
-        match abort {
-            Some(n) => n.notified().await,
+        match abort.as_mut() {
+            Some(rx) => {
+                let _ = rx.wait_for(|&v| v).await;
+            }
             None => std::future::pending::<()>().await,
         }
     };
@@ -948,7 +996,7 @@ async fn read_with_idle<R: AsyncRead + Unpin>(
     let read_fut = reader.read(buf);
     tokio::pin!(read_fut);
 
-    let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if armed.load(Ordering::Acquire) {
+    let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if *arm_rx.borrow() {
         Some(Box::pin(tokio::time::sleep(idle_timeout)))
     } else {
         None
@@ -965,28 +1013,24 @@ async fn read_with_idle<R: AsyncRead + Unpin>(
 
         tokio::select! {
             biased;
-            _ = stop_notify.notified() => return Err(RelayErr::Stopped),
+            _ = wait_true(stop_rx) => return Err(RelayErr::Stopped),
             _ = &mut abort_fut => return Err(RelayErr::Stopped),
             res = &mut read_fut => return res.map_err(|_| RelayErr::Io),
             _ = timer_fut => return Err(RelayErr::Timeout),
-            _ = arm_notify.notified(), if !has_timer => {
-                if armed.load(Ordering::Acquire) {
-                    timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
-                }
+            _ = wait_true(arm_rx), if !has_timer => {
+                timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn write_bounded_with_idle<W, FA>(
     writer: &mut W,
     data: &[u8],
     idle_timeout: Duration,
-    armed: &Arc<AtomicBool>,
-    arm_notify: &Arc<Notify>,
-    stop_notify: &Arc<Notify>,
-    abort: &Option<Arc<Notify>>,
+    arm_rx: &mut watch::Receiver<bool>,
+    stop_rx: &mut watch::Receiver<bool>,
+    abort: &mut Option<watch::Receiver<bool>>,
     on_activity: &Arc<FA>,
 ) -> Result<(), RelayErr>
 where
@@ -995,12 +1039,18 @@ where
 {
     let mut written = 0;
     while written < data.len() {
+        if *stop_rx.borrow() || abort.as_ref().is_some_and(|a| *a.borrow()) {
+            return Err(RelayErr::Stopped);
+        }
+
         let end = (written + RELAY_WRITE_CHUNK).min(data.len());
         let chunk = &data[written..end];
 
         let abort_fut = async {
-            match abort {
-                Some(n) => n.notified().await,
+            match abort.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|&v| v).await;
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -1009,7 +1059,7 @@ where
         let write_fut = writer.write(chunk);
         tokio::pin!(write_fut);
 
-        let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if armed.load(Ordering::Acquire) {
+        let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = if *arm_rx.borrow() {
             Some(Box::pin(tokio::time::sleep(idle_timeout)))
         } else {
             None
@@ -1026,14 +1076,12 @@ where
 
             tokio::select! {
                 biased;
-                _ = stop_notify.notified() => return Err(RelayErr::Stopped),
+                _ = wait_true(stop_rx) => return Err(RelayErr::Stopped),
                 _ = &mut abort_fut => return Err(RelayErr::Stopped),
                 res = &mut write_fut => break res.map_err(|_| RelayErr::Io)?,
                 _ = timer_fut => return Err(RelayErr::Timeout),
-                _ = arm_notify.notified(), if !has_timer => {
-                    if armed.load(Ordering::Acquire) {
-                        timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
-                    }
+                _ = wait_true(arm_rx), if !has_timer => {
+                    timer = Some(Box::pin(tokio::time::sleep(idle_timeout)));
                 }
             }
         };
@@ -1095,17 +1143,14 @@ pub async fn handle_admin_request(
 pub async fn serve_proxy_listener(
     listener: TcpListener,
     gateway: Arc<Gateway>,
-    mut stop_rx: watch::Receiver<bool>,
+    mut drain_rx: watch::Receiver<bool>,
 ) {
+    let mut force_rx_listener = gateway.force_close_rx();
     loop {
         let (stream, _) = tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
+            _ = wait_true(&mut drain_rx) => break,
+            _ = wait_true(&mut force_rx_listener) => break,
             res = listener.accept() => match res {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -1117,7 +1162,8 @@ pub async fn serve_proxy_listener(
 
         let _ = stream.set_nodelay(true);
         let gw = Arc::clone(&gateway);
-        let mut conn_stop = stop_rx.clone();
+        let mut conn_drain = drain_rx.clone();
+        let mut conn_force = gateway.force_close_rx();
 
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
@@ -1135,12 +1181,22 @@ pub async fn serve_proxy_listener(
                 .with_upgrades();
 
             let mut pinned = Pin::new(&mut conn);
+            let mut draining = false;
 
-            tokio::select! {
-                _ = &mut pinned => {}
-                _ = conn_stop.changed() => {
-                    pinned.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), pinned).await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_true(&mut conn_force) => {
+                        // Forced shutdown: drop connection immediately (also drops TrackedBody + OperationGuard).
+                        break;
+                    }
+                    _ = &mut pinned => break,
+                    _ = wait_true(&mut conn_drain), if !draining => {
+                        // Graceful drain: disable keep-alive and let the active request complete
+                        // within SHUTDOWN_TIMEOUT until force_close fires.
+                        draining = true;
+                        pinned.as_mut().graceful_shutdown();
+                    }
                 }
             }
         });
@@ -1155,12 +1211,7 @@ pub async fn serve_admin_listener(
     loop {
         let (stream, _) = tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
+            _ = wait_true(&mut stop_rx) => break,
             res = listener.accept() => match res {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -1189,10 +1240,14 @@ pub async fn serve_admin_listener(
 
             tokio::select! {
                 _ = tokio::time::timeout(Duration::from_secs(30), conn) => {}
-                _ = conn_stop.changed() => {}
+                _ = wait_true(&mut conn_stop) => {}
             }
         });
     }
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
 }
 
 fn unix_now_ns() -> i64 {
